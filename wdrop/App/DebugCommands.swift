@@ -381,8 +381,9 @@
             case sheet, confirmation, textEntry, view, manager, guide, onboarding
         }
 
-        /// 找到这个身份的窗口，写出 `wdrop-window-<身份>.json`（是否找到、是否可见、是否 key、标题和状态），
-        /// 窗口可见时再截图到 `wdrop-window-<身份>.png`。找不到或不可见时不截图，脚本据此判定失败，
+        /// 找到这个身份的窗口，写出 `wdrop-window-<Bundle ID>-<身份>.json`（是否找到、是否可见、是否 key、标题和状态），
+        /// 窗口可见时再截图到同名的 `.png`。文件名和内容都带本 App 的 Bundle ID，同一用户同时运行的几份副本互不混淆。
+        /// 找不到或不可见时不截图，脚本据此判定失败，
         /// 不会退回截取别的窗口。
         private static func windowSnapshot(
             _ role: WindowRole, sheet: SheetController, guide: AccessibilityGuideController
@@ -409,13 +410,15 @@
             case .onboarding:
                 window = NSApp.windows.first { $0.windowController is OnboardingWindowController }
             }
-            let base = URL.temporaryDirectory.appending(path: "wdrop-window-\(role.rawValue)")
+            let base = URL.temporaryDirectory.appending(
+                path: "wdrop-window-\(AppInfo.bundleIdentifier)-\(role.rawValue)")
             let image = base.appendingPathExtension("png")
             try? FileManager.default.removeItem(at: image)
             let visible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
             let captured = visible && window.map { capture($0, to: image) } == true
             let info: [String: Any] = [
-                "role": role.rawValue, "found": window != nil, "visible": visible, "captured": captured,
+                "bundleID": AppInfo.bundleIdentifier, "role": role.rawValue, "found": window != nil, "visible": visible,
+                "captured": captured,
                 "key": window?.isKeyWindow ?? false, "title": window?.title ?? "", "detail": detail,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) {

@@ -1,11 +1,14 @@
 #!/bin/bash
 # Scripts/compat-smoke-lib.sh 和 Scripts/run-compat-smoke.sh 的反例测试，用 Scripts/build-compat-smoke.sh 的产物：
 #   1. wdrop-mcp 没有执行权限、文件缺失时判定失败，正常的副本通过
-#   2. 已有另一个 wdrop 实例时，open 失败不能当成启动成功；结束和调试命令只作用于本次副本，另一个实例不受影响
-#   3. 要求的窗口没有打开时判定失败，打开后通过
-#   4. 「减少透明度」原来是开、关或未设置时，正常结束和中断后都恢复原状（用临时偏好域代替系统偏好）
-#   5. 有另一个实例在运行、偏好原来是开时，完整运行一次冒烟：另一个实例仍在，偏好仍是开
-# 会启动 App 副本；第 5 项还会打开系统设置，只在 CI 上或带 --allow-system-changes 时运行。
+#   2. （只在 CI 上）本机模式的冒烟不碰剪贴板：原来含图片和多种格式的内容不变，运行期间另一次复制的内容保留
+#   3. 已有另一个 wdrop 实例时，open 失败不能当成启动成功；结束和调试命令只作用于本次副本，另一个实例不受影响
+#   4. 要求的窗口没有打开时判定失败，打开后通过；并行检查时没有回应的副本拿不到另一份回执
+#   5. 「减少透明度」原来是开、关或未设置时，正常结束和中断后都恢复原状；两次运行同时开始时依次进行，
+#      结束后仍是原值；要求这项检查时开不了算失败（都用临时偏好域代替系统偏好）
+#   6. 有另一个实例在运行、偏好原来是开时，完整运行一次冒烟：另一个实例仍在，偏好仍是开
+# 会启动 App 副本。第 2 项会改动剪贴板，只在 CI 上运行；第 6 项会打开系统设置，只在 CI 上或带
+# --allow-system-changes 时运行。
 # 用法：Scripts/test-compat-smoke.sh <构建输出目录> [--allow-system-changes]
 set -uo pipefail
 
@@ -13,6 +16,8 @@ usage="用法：Scripts/test-compat-smoke.sh <构建输出目录> [--allow-syste
 tools="$(cd "${1:?$usage}" && pwd)"
 allow_system_changes=0
 [[ ${CI:-} == true || ${2:-} == --allow-system-changes ]] && allow_system_changes=1
+on_ci=0
+[[ ${CI:-} == true ]] && on_ci=1
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 test_domain="com.yepyeel.wdrop.compat-smoke-test.$$"
 export WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain"
@@ -82,7 +87,42 @@ expect $(($? == 126 ? 0 : 1)) "反例确实无法执行（退出码 126）"
 quietly check_helper "$work/missing/wdrop-mcp"
 expect $((! $?)) "缺失的 wdrop-mcp 判定失败"
 
-# MARK: - 2. 另一个实例
+# MARK: - 2. 本机模式不碰剪贴板
+
+# 在后台运行一次本机模式（去掉 CI 环境变量）的冒烟，只跑 App 会话
+run_local_session() {  # <结果目录>
+    env -u CI WDROP_SMOKE_STAGES=session bash "$repo/Scripts/run-compat-smoke.sh" "$tools" "$1" \
+        --allow-system-changes > "$1.log" 2>&1
+}
+
+if ((on_ci)); then
+    pb="$tools/pasteboard-tool"
+    original=$("$pb" write-sample A)
+    expect $([[ $original == *public.png* && $original == *com.yepyeel.wdrop.compat-test* ]] && echo 0 || echo 1) \
+        "剪贴板放好了含图片和多种格式的内容（${original}）"
+    run_local_session "$work/clipboard" &
+    session_pid=$!
+    for _ in $(seq 1 120); do
+        grep -q "02-sheet-light" "$work/clipboard/summary.txt" 2> /dev/null && break
+        sleep 0.5
+    done
+    during=$("$pb" fingerprint)
+    expect $([[ $during == "$original" ]] && echo 0 || echo 1) \
+        "冒烟运行中剪贴板没有被改动（changeCount、格式和数据都相同）"
+    copied=$("$pb" write-sample B)
+    wait "$session_pid"
+    code=$?
+    final=$("$pb" fingerprint)
+    expect $code "本机模式的冒烟通过（退出码 ${code}）"
+    expect $([[ $final == "$copied" ]] && echo 0 || echo 1) "运行期间另一次复制的内容在结束后保留（${final}）"
+    expect $(grep -q "本机不写真实剪贴板" "$work/clipboard/summary.txt" && echo 0 || echo 1) \
+        "本机模式跳过写剪贴板"
+    if ((code != 0)); then sed 's/^/    /' "$work/clipboard/summary.txt"; fi
+else
+    echo "- 跳过剪贴板检查：会改动剪贴板，只在 CI 上运行"
+fi
+
+# MARK: - 3. 另一个实例
 
 ours_app=$app ours_bundle_id=$app_bundle_id ours_data=$app_data
 prepare_app "$tools/wdrop-dev.zip" "$work/other" || { echo "✗ 没能准备另一个副本"; exit 1; }
@@ -110,7 +150,7 @@ expect $? "本次副本启动"
 ours_pid=$app_pid
 expect $([[ -n $ours_pid && $ours_pid != "$other_pid" ]] && echo 0 || echo 1) "本次副本的进程不是另一个实例"
 
-# MARK: - 3. 窗口没有打开时失败
+# MARK: - 4. 窗口
 
 quietly require_window manager missing-manager
 expect $((! $?)) "管理窗口没有打开时 require_window 判定失败"
@@ -128,11 +168,40 @@ quietly require_window manager other-manager
 expect $((! $?)) "另一个实例没有收到打开管理窗口的命令"
 app_bundle_id=$ours_bundle_id
 
+# 并行检查（各自一个进程）：本次副本的管理窗口开着；另一个实例开着但管理窗口没开；第三个 ID 没有 App 回应。
+# 每个只能读到自己的回执：本次副本通过，另两个失败，没有回应的拿不到截图。
+parallel_check() {  # <Bundle ID> <结果目录>
+    WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" bash -c '
+        source "$1/Scripts/compat-smoke-lib.sh"
+        smoke_tools=$2 app_bundle_id=$3 smoke_results=$4
+        mkdir -p "$smoke_results/screens"
+        window_timeout=3 require_window manager parallel-manager > "$smoke_results/out.log" 2>&1
+    ' _ "$repo" "$tools" "$1" "$2"
+}
+silent_id="com.yepyeel.wdrop.compat-smoke.no-such-app.$$"
+parallel_check "$ours_bundle_id" "$work/parallel-ours" &
+ours_job=$!
+parallel_check "$other_bundle_id" "$work/parallel-other" &
+other_job=$!
+parallel_check "$silent_id" "$work/parallel-silent" &
+silent_job=$!
+wait "$ours_job"
+ours_code=$?
+wait "$other_job"
+other_code=$?
+wait "$silent_job"
+silent_code=$?
+expect $ours_code "并行检查：本次副本读到自己的管理窗口回执并通过"
+expect $([[ $other_code != 0 ]] && grep -q "没有 manager 窗口" "$work/parallel-other/out.log" && echo 0 || echo 1) \
+    "并行检查：另一个实例读到的是自己的回执（没有管理窗口），不是本次副本的"
+expect $([[ $silent_code != 0 && ! -e $work/parallel-silent/screens/parallel-manager.png ]] && echo 0 || echo 1) \
+    "并行检查：没有回应的 ID 判定失败，也拿不到别人的截图"
+
 stop_app
 expect $([[ -z $(app_pids) ]] && echo 0 || echo 1) "本次副本已结束"
 expect $(kill -0 "$other_pid" 2> /dev/null && echo 0 || echo 1) "结束本次副本不影响另一个实例"
 
-# MARK: - 4. 偏好恢复
+# MARK: - 5. 偏好
 
 pref() { defaults read "$test_domain" reduceTransparency 2> /dev/null || echo unset; }
 for original in 1 0 unset; do
@@ -162,7 +231,80 @@ for original in 1 0 unset; do
     expect $([[ $(pref) == "$original" ]] && echo 0 || echo 1) "原值 ${original}：中断后恢复（实际 $(pref)）"
 done
 
-# MARK: - 5. 完整运行
+# 两次运行同时开始：用运行锁依次进行，各自恢复，结束后仍是原值（并行不加锁时会交错成开）
+defaults write "$test_domain" reduceTransparency -bool false
+serial_run() {  # <记录文件>
+    WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" bash -c '
+        source "$1/Scripts/compat-smoke-lib.sh"
+        trap smoke_cleanup EXIT
+        acquire_smoke_lock || exit 1
+        echo "start $(python3 -c "import time; print(time.time())")" >> "$2"
+        set_reduce_transparency true
+        sleep 2
+        restore_reduce_transparency
+        echo "end $(python3 -c "import time; print(time.time())")" >> "$2"
+    ' _ "$repo" "$1"
+}
+serial_run "$work/serial-1" &
+first_job=$!
+serial_run "$work/serial-2" &
+second_job=$!
+wait "$first_job"
+first_code=$?
+wait "$second_job"
+second_code=$?
+expect $([[ $first_code == 0 && $second_code == 0 ]] && echo 0 || echo 1) "两次运行都拿到了运行锁"
+expect $([[ $(pref) == 0 ]] && echo 0 || echo 1) "两次运行同时开始，结束后偏好仍是原来的关（实际 $(pref)）"
+python3 - "$work/serial-1" "$work/serial-2" <<'PY'
+import sys
+spans = []
+for path in sys.argv[1:]:
+    marks = dict(line.split() for line in open(path))
+    spans.append((float(marks["start"]), float(marks["end"])))
+(a, b), (c, d) = sorted(spans)
+sys.exit(0 if b <= c else 1)
+PY
+expect $? "两次运行没有同时改偏好（时间段不重叠）"
+
+# 真的同时启动两次冒烟（只跑「减少透明度」这一段）：后一次等前一次结束，两次都通过，偏好仍是原值
+both_runs() {  # <结果目录>
+    env -u CI WDROP_SMOKE_STAGES=transparency WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" \
+        bash "$repo/Scripts/run-compat-smoke.sh" "$tools" "$1" --allow-system-changes > "$1.log" 2>&1
+}
+both_runs "$work/both-1" &
+run_one=$!
+both_runs "$work/both-2" &
+run_two=$!
+wait "$run_one"
+code_one=$?
+wait "$run_two"
+code_two=$?
+expect $([[ $code_one == 0 && $code_two == 0 ]] && echo 0 || echo 1) "同时启动的两次冒烟都通过（${code_one}、${code_two}）"
+expect $(cat "$work/both-1/summary.txt" "$work/both-2/summary.txt" | grep -q "等它结束" && echo 0 || echo 1) \
+    "后启动的一次等前一次结束"
+expect $([[ $(pref) == 0 ]] && echo 0 || echo 1) "两次冒烟结束后偏好仍是原来的关（实际 $(pref)）"
+
+# 要求这项检查时（CI 或 --allow-system-changes），「减少透明度」开不了就算失败
+failing_run() {  # <结果目录> [参数…]
+    local dir=$1
+    shift
+    WDROP_SMOKE_STAGES=transparency WDROP_SMOKE_PREFERENCE_DOMAIN=/nonexistent-wdrop-compat/pref \
+        bash "$repo/Scripts/run-compat-smoke.sh" "$tools" "$dir" ${@+"$@"} > "$dir.log" 2>&1
+}
+env -u CI bash -c "$(declare -f failing_run); repo='$repo' tools='$tools'; failing_run '$work/fail-flag' --allow-system-changes"
+code=$?
+expect $([[ $code != 0 ]] && grep -q "FAIL 无法开启减少透明度" "$work/fail-flag/summary.txt" && echo 0 || echo 1) \
+    "带 --allow-system-changes 时开不了「减少透明度」判定失败（退出码 ${code}）"
+CI=true bash -c "$(declare -f failing_run); repo='$repo' tools='$tools'; failing_run '$work/fail-ci'"
+code=$?
+expect $([[ $code != 0 ]] && grep -q "FAIL 无法开启减少透明度" "$work/fail-ci/summary.txt" && echo 0 || echo 1) \
+    "CI 上开不了「减少透明度」判定失败（退出码 ${code}）"
+env -u CI bash -c "$(declare -f failing_run); repo='$repo' tools='$tools'; failing_run '$work/fail-local'"
+code=$?
+expect $([[ $code == 0 ]] && grep -q "SKIP 减少透明度" "$work/fail-local/summary.txt" && echo 0 || echo 1) \
+    "默认的本机模式跳过「减少透明度」（退出码 ${code}）"
+
+# MARK: - 6. 完整运行
 
 if ((allow_system_changes)); then
     defaults write "$test_domain" reduceTransparency -bool true

@@ -3,7 +3,8 @@
 #
 # 隔离：每次运行把调试版 App 复制一份，改成本次专用的 Bundle ID 和数据目录（D-69），去掉 Finder 服务后重新临时签名。
 # 偏好设置、数据库和调试命令的通知名都随之独立，不会发给日常的开发版、测试版或正式版；进程只按本次副本的路径判断和结束。
-# 改动的系统偏好（减少透明度）和剪贴板在正常结束、失败或中断时都恢复原状。
+# 同一用户同时只运行一次（acquire_smoke_lock）。改动的系统偏好（减少透明度）在正常结束、失败或中断时恢复原值。
+# 真实剪贴板无法无损恢复（多种格式、图片、隐私标记，以及期间用户新复制的内容），只在 CI 的一次性机器上写。
 
 smoke_failures=0
 smoke_summary=/dev/null
@@ -108,19 +109,27 @@ send() {
 
 # MARK: - 窗口
 
-# 让 App 写出这个身份的窗口信息，成功时返回 0，信息在 $smoke_temp/wdrop-window-<身份>.json
+# 本次副本对某个身份的窗口回执（JSON 和 PNG 去掉扩展名的路径）。文件名带本次的 Bundle ID，
+# 同一用户同时运行的副本互不读到对方的回执。
+window_base() { echo "${smoke_temp}wdrop-window-${app_bundle_id}-$1"; }
+
+# 让 App 写出这个身份的窗口信息。只接受本次副本写的、内容里 Bundle ID 也对得上的回执，成功时返回 0。
 window_info() {
-    local role=$1 base="${smoke_temp}wdrop-window-$1" _
+    local role=$1 base _
+    base=$(window_base "$role")
     rm -f "$base.json" "$base.png"
     "$smoke_tools/debug-command" --bundle-id "$app_bundle_id" "window.$role"
     for _ in $(seq 1 25); do
-        [[ -s $base.json ]] && return 0
+        if [[ -s $base.json ]]; then
+            [[ $(window_field "$role" bundleID) == "$app_bundle_id" ]] && return 0
+            return 1
+        fi
         sleep 0.2
     done
     return 1
 }
 
-window_field() { plutil -extract "$2" raw "${smoke_temp}wdrop-window-$1.json" 2> /dev/null; }
+window_field() { plutil -extract "$2" raw "$(window_base "$1").json" 2> /dev/null; }
 
 window_visible() { window_info "$1" && [[ $(window_field "$1" visible) == true ]]; }
 
@@ -129,7 +138,8 @@ window_visible() { window_info "$1" && [[ $(window_field "$1" visible) == true ]
 # 窗口可能稍后才出现（如授权引导要等系统设置打开）：最多等 window_timeout 秒（默认 5）让它变为可见。
 require_window() {
     local role=$1 name=$2 detail=${3:-} title=${4:-}
-    local base="${smoke_temp}wdrop-window-$role" deadline=$((SECONDS + ${window_timeout:-5}))
+    local base deadline=$((SECONDS + ${window_timeout:-5}))
+    base=$(window_base "$role")
     while :; do
         if ! window_info "$role"; then
             failed "${name}：App 没有回应 $role 窗口检查"
@@ -187,7 +197,44 @@ check_helper() {
     pass "wdrop-mcp 可以执行，空输入时退出码 0"
 }
 
-# MARK: - 系统偏好和剪贴板
+# MARK: - 同一用户只运行一次
+
+# 系统偏好、剪贴板和屏幕焦点是同一用户共享的：同一时间只允许一次冒烟运行，后来的一次等前一次结束。
+smoke_lock="${smoke_temp}wdrop-compat-smoke.lock"
+smoke_lock_owned=0
+
+# acquire_smoke_lock [进程号]：拿到锁时返回 0；最多等 WDROP_SMOKE_LOCK_TIMEOUT 秒（默认 1200）
+acquire_smoke_lock() {
+    local owner=${1:-$$} deadline=$((SECONDS + ${WDROP_SMOKE_LOCK_TIMEOUT:-1200})) holder waited=0
+    while ! mkdir "$smoke_lock" 2> /dev/null; do
+        holder=$(cat "$smoke_lock/pid" 2> /dev/null)
+        if [[ -n $holder ]] && ! kill -0 "$holder" 2> /dev/null; then
+            rm -rf "$smoke_lock"  # 上一次运行已经退出，锁是遗留的
+            continue
+        fi
+        if [[ -z $holder ]] && [[ -n $(find "$smoke_lock" -maxdepth 0 -mmin +1 2> /dev/null) ]]; then
+            rm -rf "$smoke_lock"  # 建了锁却没写进程号就退出了
+            continue
+        fi
+        if ((SECONDS >= deadline)); then
+            failed "等另一次冒烟运行（进程 ${holder:-?}）结束超时"
+            return 1
+        fi
+        ((waited)) || note "另一次冒烟运行（进程 ${holder:-?}）还没结束，等它结束"
+        waited=1
+        sleep 1
+    done
+    echo "$owner" > "$smoke_lock/pid"
+    smoke_lock_owned=1
+}
+
+release_smoke_lock() {
+    ((smoke_lock_owned)) || return 0
+    rm -rf "$smoke_lock"
+    smoke_lock_owned=0
+}
+
+# MARK: - 系统偏好
 
 saved_transparency=""
 
@@ -214,30 +261,12 @@ restore_reduce_transparency() {
     saved_transparency=""
 }
 
-saved_clipboard=""
-has_saved_clipboard=0
-
-# 只能保存和恢复纯文本，所以只在允许改动系统状态时才动剪贴板
-save_clipboard() {
-    ((has_saved_clipboard)) && return 0
-    saved_clipboard="$(pbpaste 2> /dev/null; printf x)"
-    saved_clipboard=${saved_clipboard%x}
-    has_saved_clipboard=1
-}
-
-restore_clipboard() {
-    ((has_saved_clipboard)) || return 0
-    printf '%s' "$saved_clipboard" | pbcopy
-    has_saved_clipboard=0
-}
-
 # MARK: - 清理
 
-# 结束本次副本，恢复偏好和剪贴板，删掉副本的偏好设置、数据目录和 LaunchServices 登记。可以重复调用。
+# 结束本次副本，恢复偏好，删掉副本的偏好设置、数据目录和 LaunchServices 登记，最后释放运行锁。可以重复调用。
 smoke_cleanup() {
     stop_app
     restore_reduce_transparency
-    restore_clipboard
     if [[ -n $app_bundle_id ]]; then
         defaults delete "$app_bundle_id" > /dev/null 2>&1 || true
         rm -f "$HOME/Library/Preferences/$app_bundle_id.plist"
@@ -248,4 +277,5 @@ smoke_cleanup() {
     if [[ -n $app && -d $app ]]; then
         "$lsregister" -u "$app" > /dev/null 2>&1 || true
     fi
+    release_smoke_lock
 }
