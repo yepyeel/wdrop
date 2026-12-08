@@ -38,9 +38,7 @@ extension AppDatabase {
     }
 
     /// 等待获取标题的链接数；数据库变化时给出新的值。
-    public func observeLinkMetadataBacklog(since: Date, ignoredApps: Set<String> = []) -> some AsyncSequence<
-        Int, any Error
-    > {
+    public func observeLinkMetadataBacklog(since: Date, ignoredApps: Set<String> = []) -> AsyncValueObservation<Int> {
         ValueObservation.tracking { db in
             try Self.needsLinkMetadata(since: since, ignoredApps: ignoredApps).fetchCount(db)
         }

@@ -214,7 +214,7 @@ extension AppDatabase {
         }
     }
 
-    public func observeAgentClients() -> some AsyncSequence<[AgentClientRecord], any Error> {
+    public func observeAgentClients() -> AsyncValueObservation<[AgentClientRecord]> {
         ValueObservation.tracking { db in
             try AgentClientRecord.order(Column("lastCallAt").desc, Column("clientKey")).fetchAll(db)
         }
@@ -239,7 +239,7 @@ extension AppDatabase {
         _ = try writer.write { db in try AgentActivityRecord.deleteAll(db) }
     }
 
-    public func observeAgentActivity(limit: Int = 100) -> some AsyncSequence<[AgentActivityRecord], any Error> {
+    public func observeAgentActivity(limit: Int = 100) -> AsyncValueObservation<[AgentActivityRecord]> {
         ValueObservation.tracking { db in
             try Self.recentAgentActivity(in: db, limit: limit)
         }
@@ -247,7 +247,7 @@ extension AppDatabase {
         .values(in: writer)
     }
 
-    public func observeAgentActivityEntries(limit: Int = 20) -> some AsyncSequence<[AgentActivityEntry], any Error> {
+    public func observeAgentActivityEntries(limit: Int = 20) -> AsyncValueObservation<[AgentActivityEntry]> {
         ValueObservation.tracking { db in
             let records = try Self.recentAgentActivity(in: db, limit: limit)
             let ids = Array(Set(records.flatMap(\.itemIDs)))

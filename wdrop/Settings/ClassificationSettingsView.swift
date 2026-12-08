@@ -1,6 +1,7 @@
 import Capture
 import Classification
 import Core
+import GRDB
 import OSLog
 import SwiftUI
 

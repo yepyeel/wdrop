@@ -1,5 +1,6 @@
 import AppKit
 import Core
+import GRDB
 import OSLog
 import Observation
 import Search
@@ -223,7 +224,7 @@ final class SheetCards {
     }
 
     private func consume(
-        _ updates: some AsyncSequence<[ItemRow], any Error>, search: ItemSearch, generation: Int
+        _ updates: AsyncValueObservation<[ItemRow]>, search: ItemSearch, generation: Int
     ) async throws {
         var isInitialResult = true
         for try await rows in updates {

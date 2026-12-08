@@ -1,6 +1,7 @@
 import AppKit
 import Capture
 import Core
+import GRDB
 import Quartz
 import Storage
 import SwiftUI

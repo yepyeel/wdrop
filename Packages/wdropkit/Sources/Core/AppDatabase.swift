@@ -352,7 +352,7 @@ extension AppDatabase {
     }
 
     /// 某个区域中没有删除的条目，最新的在前；数据库变化时给出新的结果（Sheet 卡片区用）。
-    public func observeItems(in zone: Zone, limit: Int) -> some AsyncSequence<[Item], any Error> {
+    public func observeItems(in zone: Zone, limit: Int) -> AsyncValueObservation<[Item]> {
         ValueObservation.tracking { db in
             try Item.all().visible(in: zone).limit(limit).fetchAll(db)
         }
@@ -361,7 +361,7 @@ extension AppDatabase {
     }
 
     /// 「最近删除」中的条目；数据库变化时给出新的结果。
-    public func observeRecentlyDeletedItems(limit: Int) -> some AsyncSequence<[Item], any Error> {
+    public func observeRecentlyDeletedItems(limit: Int) -> AsyncValueObservation<[Item]> {
         ValueObservation.tracking { db in
             try Item.all().recentlyDeleted().limit(limit).fetchAll(db)
         }
@@ -438,7 +438,7 @@ extension AppDatabase {
     }
 
     /// SH-12：独立快速查看只观察当前条目，不为了保持预览而保留整份卡片列表。
-    public func observeItem(id: Item.ID) -> some AsyncSequence<Item?, any Error> {
+    public func observeItem(id: Item.ID) -> AsyncValueObservation<Item?> {
         ValueObservation.tracking { db in
             try Item.filter(Item.Columns.id == id).fetchOne(db)
         }
@@ -447,7 +447,7 @@ extension AppDatabase {
     }
 
     /// D-88：为正在显示的长文本卡片读取一条正文，在数据库队列上计数，只交回字数。
-    public func observeSearchTextCharacterCount(of item: Item) -> some AsyncSequence<Int?, any Error> {
+    public func observeSearchTextCharacterCount(of item: Item) -> AsyncValueObservation<Int?> {
         let id = item.id
         let rowID = item.rowID
         return ValueObservation.tracking { db in

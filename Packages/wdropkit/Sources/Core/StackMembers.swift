@@ -16,7 +16,7 @@ extension AppDatabase {
     }
 
     /// 展开的子卡片持续观察成员变化；不能只在初次展开时读一次（ST-05、ST-13）。
-    public func observeFiles(in stack: Item) -> some AsyncSequence<[Item], any Error> {
+    public func observeFiles(in stack: Item) -> AsyncValueObservation<[Item]> {
         ValueObservation.tracking { db in
             let parent = Item.select(Item.Columns.rowID).filter(Item.Columns.id == stack.id)
             return try Item.filter(parent.contains(Item.Columns.parentRowID)).order(Item.Columns.rowID).fetchAll(db)
