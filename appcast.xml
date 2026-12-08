@@ -1,0 +1,18 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>wdrop</title>
+        <item>
+            <title>wdrop 1.3.11</title>
+            <pubDate>Fri, 04 Dec 2026 13:56:13 +0800</pubDate>
+            <sparkle:version>24</sparkle:version>
+            <sparkle:shortVersionString>1.3.11</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description xml:lang="zh-Hans"><![CDATA[<h3>修复</h3>
+<ul><li>从「设置」切回「内容管理」时，切换滑块不再卡顿</li></ul>]]></description>
+            <description xml:lang="en"><![CDATA[<h3>Fixed</h3>
+<ul><li>The switcher slider no longer stutters when returning to Content from Settings</li></ul>]]></description>
+            <enclosure url="https://github.com/yepyeel/wdrop/releases/download/v1.3.11/wdrop-1.3.11.dmg" length="13297879" type="application/octet-stream" sparkle:edSignature="JNLRgXD8i0fEOXwMXI13fmGABfYfsF0dMlTSnlHRbfHIj40nHZ1HmXZC2eg8BovYxdqTWnHb2A3CWaQU58XIBg=="/>
+        </item>
+    </channel>
+</rss>
