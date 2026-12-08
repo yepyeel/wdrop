@@ -86,7 +86,7 @@ struct SettingsForm<Content: View>: View {
         .overlay(alignment: .topLeading) {
             SettingsPageTitle(
                 title: page.title, scroll: scroll, leading: max(0, (width - contentWidth) / 2) + 4,
-                titlebarHeight: titlebarHeight)
+                titlebarHeight: titlebarHeight, fadesBeforeDocking: Self.fadesPageTitle)
         }
         // 滚动区域从标题栏下面开始（D-61）：设置页的标题栏不画底色（见 ManagementWindowController），
         // 内容不滚到窗口按钮那一行，上方只有页面的底色。
@@ -97,6 +97,13 @@ struct SettingsForm<Content: View>: View {
         } action: {
             if $0 > 0 { titlebarHeight = $0 }
         }
+    }
+
+    /// D-107：macOS 14、15 没有 `.toolbar(removing: .title)`，标题栏一直显示窗口标题（页面名称），
+    /// 页面名称滚上去时一边缩小一边淡出，不停进标题栏，避免和窗口标题叠在一起。
+    private static var fadesPageTitle: Bool {
+        if #available(macOS 26, *), !LegacyUI.isForced { return false }
+        return true
     }
 
     private func updateScrollOffset(_ offset: CGFloat) {
@@ -205,6 +212,8 @@ struct SettingsPageTitle: View {
     /// 大标题的左边到内容区左边的距离。
     let leading: CGFloat
     let titlebarHeight: CGFloat
+    /// macOS 14、15：标题栏里已有窗口标题，滚到顶时淡出而不是停进标题栏。
+    var fadesBeforeDocking = false
 
     var body: some View {
         // 滚动区域从标题栏下面 1 pt 开始
@@ -222,6 +231,7 @@ struct SettingsPageTitle: View {
             .offset(
                 x: leading + (Self.dockedLeading - leading) * progress, y: center - Self.lineHeight / 2
             )
+            .opacity(fadesBeforeDocking ? 1 - progress : 1)
             .accessibilityAddTraits(.isHeader)
             .allowsHitTesting(false)
     }
