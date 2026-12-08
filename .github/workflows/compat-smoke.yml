@@ -71,6 +71,12 @@ jobs:
           chmod +x "$RUNNER_TEMP"/compat/*-tests "$RUNNER_TEMP"/compat/compat-runtime-probe "$RUNNER_TEMP"/compat/debug-command
           bash Scripts/run-compat-smoke.sh "$RUNNER_TEMP/compat" "$RUNNER_TEMP/results"
 
+      # Counterexamples for the smoke script itself: broken helper, missing windows, another running
+      # instance, and restoring Reduce Transparency after normal exit and interruption.
+      - name: Test the smoke script
+        if: always()
+        run: bash Scripts/test-compat-smoke.sh "$RUNNER_TEMP/compat"
+
       - name: Summary
         if: always()
         run: cat "$RUNNER_TEMP/results/system.txt" "$RUNNER_TEMP/results/summary.txt" >> "$GITHUB_STEP_SUMMARY" || true
