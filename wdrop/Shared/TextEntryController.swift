@@ -207,7 +207,6 @@ struct TextEntryView: View {
     @Bindable var field: Field
     let onCancel: () -> Void
     let onConfirm: () -> Void
-    @FocusState private var isTextFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -216,12 +215,9 @@ struct TextEntryView: View {
             TextField("Name (Optional)", text: $field.name)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
-            TextEditor(text: $field.text)
-                .font(.system(size: 13))
-                .scrollContentBackground(.hidden)
-                .focused($isTextFocused)
-                .padding(6)
+            PlainTextEditor(text: $field.text)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay {
                     RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
                 }
@@ -251,7 +247,96 @@ struct TextEntryView: View {
         .allowsWindowActivationEvents(true)
         .floatingCard(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(FloatingCard.shadowMargin)
-        .onAppear { isTextFocused = true }
+    }
+}
+
+/// 纯文本多行编辑器：直接用 AppKit 的 `NSScrollView` + `NSTextView`，滚动条样式和宽度完全跟随系统设置
+/// （SwiftUI 的 `TextEditor` 内部会强制固定为传统粗滚动条）。
+private struct PlainTextEditor: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let textView = FocusingTextView()
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.drawsBackground = false
+        textView.font = .systemFont(ofSize: 13)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: 6, height: 8)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.delegate = context.coordinator
+        textView.string = text
+
+        let scrollView = OverlayScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.text = $text
+        if scrollView.scrollerStyle != .overlay {
+            scrollView.scrollerStyle = .overlay
+        }
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        if !textView.hasMarkedText(), textView.string != text {
+            textView.string = text
+        }
+    }
+
+    /// 始终使用 macOS 系统原生浮层滚动条（与 `SettingsForm` 一致）：静止时自动隐藏、滚动时以细条浮现，
+    /// 避免接外接鼠标时系统切换到粗灰常驻滚槽。
+    final class OverlayScrollView: NSScrollView {
+        override var scrollerStyle: NSScroller.Style {
+            get { super.scrollerStyle }
+            set { super.scrollerStyle = .overlay }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) {
+            self.text = text
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            let value = textView.string
+            if text.wrappedValue != value {
+                text.wrappedValue = value
+            }
+        }
+    }
+
+    /// 首次进入窗口时自动获得焦点，让卡片弹出后可以直接打字。
+    final class FocusingTextView: NSTextView {
+        private var didFocus = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard !didFocus, let window else { return }
+            didFocus = true
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                window.makeFirstResponder(self)
+            }
+        }
     }
 }
 
