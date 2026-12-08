@@ -50,7 +50,7 @@ display_version=$version
 if (( revision > 0 )); then
     display_version="$version ($revision)"
 fi
-print "归档 $display_version（签名：$identity）…"
+print "归档 $display_version…"
 typeset -a archive_settings=(
     DEVELOPMENT_TEAM="$team"
     CODE_SIGN_STYLE=Manual

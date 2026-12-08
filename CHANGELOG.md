@@ -2,6 +2,22 @@
 
 这里的内容会显示在 App 的更新窗口和 GitHub Releases。
 
+## 1.3.12 - 2026-12-08
+
+### 简体中文
+
+#### 改进
+
+- 正式开源发布，软件更新源迁移至开源仓库（`yepyeel/wdrop`）
+- 开源构建默认支持本地免证书签名，降低从源码构建门槛
+
+### English
+
+#### Changed
+
+- Open-source release with software updates now hosted on `yepyeel/wdrop`
+- Default ad-hoc signing for frictionless builds from source
+
 ## 1.3.11 - 2026-12-04
 
 ### 简体中文
