@@ -3,8 +3,8 @@ import AgentProtocol
 import Core
 import Foundation
 import Storage
-import Synchronization
 import Testing
+import os
 
 @MainActor
 final class AgentServiceFixture {
@@ -12,7 +12,7 @@ final class AgentServiceFixture {
         path: "agent-\(UUID())", directoryHint: .isDirectory)
     let peer = AgentPeer(key: "team:tests:fixture", signingIdentifier: "fixture", executablePath: "/bin/fixture")
     let library: Library
-    nonisolated private let currentPolicy = Mutex(AgentAccessPolicy(isEnabled: true))
+    nonisolated private let currentPolicy = OSAllocatedUnfairLock(initialState: AgentAccessPolicy(isEnabled: true))
     var policy: AgentAccessPolicy {
         get { currentPolicy.withLock { $0 } }
         set { currentPolicy.withLock { $0 = newValue } }

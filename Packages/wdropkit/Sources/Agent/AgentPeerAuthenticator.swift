@@ -2,7 +2,7 @@ import Core
 import Darwin
 import Foundation
 import Security
-import Synchronization
+import os
 
 public struct AgentSessionAuthorization: Equatable, Identifiable, Sendable {
     public let id: String
@@ -17,7 +17,7 @@ package final class AgentSessionApproval: Sendable {
     }
 
     package let interpreter: String
-    private let choice = Mutex(Choice())
+    private let choice = OSAllocatedUnfairLock(initialState: Choice())
     private let changed: @Sendable () -> Void
 
     package init(interpreter: String, changed: @escaping @Sendable () -> Void = {}) {
@@ -86,14 +86,15 @@ public struct AgentPeerAuthenticator: Sendable {
             let exit: any DispatchSourceProcess
         }
 
-        private let entries = Mutex<[pid_t: Entry]>([:])
+        /// 条目里的进程退出监听不能跨线程传递，只在锁内读写，取消监听和拒绝旧授权放在锁外。
+        private let entries = OSAllocatedUnfairLock<[pid_t: Entry]>(uncheckedState: [:])
         private let exitQueue = DispatchQueue(label: "wdrop.agent.session-exits")
         private let changed: @Sendable () -> Void
 
         init(changed: @escaping @Sendable () -> Void) { self.changed = changed }
 
         deinit {
-            let remaining = entries.withLock { current in
+            let remaining = entries.withLockUnchecked { current in
                 let snapshot = Array(current.values)
                 current.removeAll()
                 return snapshot
@@ -105,7 +106,7 @@ public struct AgentPeerAuthenticator: Sendable {
         }
 
         var authorizations: [AgentSessionAuthorization] {
-            entries.withLock { current in
+            entries.withLockUnchecked { current in
                 current.values.compactMap { entry in
                     entry.approval.grantedName.map {
                         AgentSessionAuthorization(
@@ -116,14 +117,14 @@ public struct AgentPeerAuthenticator: Sendable {
         }
 
         func revoke(_ id: String) -> Bool {
-            let approval = entries.withLock { current in
+            let approval = entries.withLockUnchecked { current in
                 current.values.first { $0.process.helperKey == id && $0.approval.grantedName != nil }?.approval
             }
             return approval?.deny() ?? false
         }
 
         func approval(for helper: ProcessSnapshot, interpreter: String) -> AgentSessionApproval? {
-            let (approval, previous): (AgentSessionApproval?, Entry?) = entries.withLock { current in
+            let (approval, previous): (AgentSessionApproval?, Entry?) = entries.withLockUnchecked { current in
                 guard ProcessSnapshot(pid: helper.id) == helper else { return (nil, nil) }
                 if let entry = current[helper.id], entry.process == helper, entry.approval.interpreter == interpreter {
                     return (entry.approval, nil)
@@ -150,7 +151,7 @@ public struct AgentPeerAuthenticator: Sendable {
         }
 
         private func ended(pid: pid_t, approval: AgentSessionApproval) {
-            let entry = entries.withLock { current -> Entry? in
+            let entry = entries.withLockUnchecked { current -> Entry? in
                 guard current[pid]?.approval === approval else { return nil }
                 return current.removeValue(forKey: pid)
             }

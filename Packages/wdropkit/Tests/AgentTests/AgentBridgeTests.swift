@@ -4,8 +4,8 @@ import Core
 import Darwin
 import Foundation
 import Storage
-import Synchronization
 import Testing
+import os
 
 @Suite(.timeLimit(.minutes(1))) struct AgentBridgeTests {
     private let fixturePeer = AgentPeer(key: "test", signingIdentifier: "test", executablePath: "/test")
@@ -176,7 +176,7 @@ import Testing
         try await withSocket { path in
             let (started, signalStart) = AsyncStream<Void>.makeStream()
             let (released, releaseCall) = AsyncStream<Void>.makeStream()
-            let drained = Mutex(false)
+            let drained = OSAllocatedUnfairLock(initialState: false)
             let server = AgentBridgeServer(socketURL: path, authorize: { _ in fixturePeer }) { _, request in
                 if request.arguments["query"] == "hold" {
                     signalStart.yield(())
@@ -343,7 +343,7 @@ import Testing
     func sharedInterpreterCannotPassItsGrantToAnotherHelper() async throws {
         let executable = URL(filePath: try #require(ProcessInfo.processInfo.environment["WDROP_MCP_EXECUTABLE"]))
         let app = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let changes = Mutex(0)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
         let candidate = AgentPeerAuthenticator(
             appURL: app, sessionAuthorizationsChanged: { changes.withLock { $0 += 1 } })
         let authenticator = try #require(candidate)
