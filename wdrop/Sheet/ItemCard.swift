@@ -1,5 +1,6 @@
 import AppKit
 import Core
+import GRDB
 import SwiftUI
 
 /// 一张卡片（PRD-01 §5，Q-06 方案 B「实色」）：头部是名称和时间，中间是按类型的预览，底部是补充信息。

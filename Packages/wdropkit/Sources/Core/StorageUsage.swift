@@ -54,7 +54,7 @@ public struct StorageUsage: Equatable, Sendable {
 
 extension AppDatabase {
     /// U-07、MW-01：一次查询读取三个计数，不加载条目内容。
-    public func observeSidebarCounts() -> some AsyncSequence<SidebarCounts, any Error> {
+    public func observeSidebarCounts() -> AsyncValueObservation<SidebarCounts> {
         ValueObservation.tracking { db in
             guard
                 let row = try Row.fetchOne(
@@ -74,7 +74,7 @@ extension AppDatabase {
     }
 
     /// ST-53：存储页面打开时持续统计，数据库变化时重新统计。
-    public func observeStorageUsage(idleShelfBefore: Date) -> some AsyncSequence<StorageUsage, any Error> {
+    public func observeStorageUsage(idleShelfBefore: Date) -> AsyncValueObservation<StorageUsage> {
         ValueObservation.tracking { db in
             try Self.storageUsage(idleShelfBefore: idleShelfBefore, largestCount: 10, in: db)
         }

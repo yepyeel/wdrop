@@ -208,7 +208,7 @@ extension AppDatabase {
     public func observeClassificationBacklog(
         since: Date, ignoredApps: Set<String> = [], zones: Set<Zone> = Set(Zone.allCases),
         zoneSince: [Zone: Date] = [:]
-    ) -> some AsyncSequence<Int, any Error> {
+    ) -> AsyncValueObservation<Int> {
         ValueObservation.tracking { db in
             try Self.needsClassification(since: since, ignoredApps: ignoredApps, zones: zones, zoneSince: zoneSince)
                 .fetchCount(db)

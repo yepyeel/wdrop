@@ -3,6 +3,7 @@ import AgentProtocol
 import AppKit
 import Capture
 import Core
+import GRDB
 import SwiftUI
 
 struct AgentAccessSettingsView: View {

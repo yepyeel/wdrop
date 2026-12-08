@@ -66,7 +66,7 @@ extension AppDatabase {
     /// JV-11：设置页打开时持续显示，每次请求成功后更新。
     public func observeClassificationUsage(
         provider: String, in date: Date = .now, calendar: Calendar = .current
-    ) -> some AsyncSequence<ClassificationUsage, any Error> {
+    ) -> AsyncValueObservation<ClassificationUsage> {
         let month = Self.usageMonth(of: date, calendar: calendar)
         return ValueObservation.tracking { db in try Self.classificationUsage(provider: provider, month: month, in: db)
         }

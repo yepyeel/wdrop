@@ -25,7 +25,7 @@ extension AppDatabase {
     }
 
     /// 等待识别的条目数；数据库变化时给出新的值。
-    public func observeRecognitionBacklog() -> some AsyncSequence<Int, any Error> {
+    public func observeRecognitionBacklog() -> AsyncValueObservation<Int> {
         ValueObservation.tracking { db in try Item.filter(Self.needsRecognition).fetchCount(db) }
             .removeDuplicates()
             .values(in: writer)

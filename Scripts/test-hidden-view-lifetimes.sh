@@ -16,6 +16,7 @@ xcrun swiftc -swift-version 6 -default-isolation MainActor -parse-as-library \
     "$repo_root/wdrop/Shared/ToastView.swift" \
     "$repo_root/wdrop/Shared/FloatingPanel.swift" \
     "$repo_root/wdrop/Shared/FloatingCard.swift" \
+    "$repo_root/wdrop/Shared/LegacyUI.swift" \
     "$repo_root/wdrop/Shared/Color+Appearance.swift" \
     "$repo_root/wdrop/Shared/NSScreen+Mouse.swift" \
     "$repo_root/Scripts/RegressionTests/HiddenViewLifetimeTests.swift" \

@@ -42,49 +42,7 @@ struct ItemBrowser: View {
             }
         }
         .animation(reduceMotion ? .easeInOut(duration: 0.18) : .snappy(duration: 0.22), value: model.showsInspector)
-        .toolbar {
-            ToolbarItemGroup {
-                // ST-27：只在库和集合中新建，新的条目放在这里
-                if model.section == .library || model.currentCollection != nil {
-                    Button {
-                        model.perform(.newText(model.currentCollection))
-                    } label: {
-                        Label("New Text", systemImage: "square.and.pencil")
-                    }
-                    .controlSize(.small)
-                    .help(Text("New Text"))
-                }
-                // U-06：紧凑筛选菜单（类型 / 存储方式 / 分类 / 来源 / 时间）
-                ManagementFilterMenu(model: model)
-                    .controlSize(.small)
-            }
-            ToolbarItemGroup {
-                if model.layout == .grid {
-                    SortMenu(model: model)
-                        .controlSize(.small)
-                }
-                Picker("View", selection: $model.layout) {
-                    Label("Grid", systemImage: "square.grid.2x2").tag(ManagementModel.Layout.grid)
-                    Label("List", systemImage: "list.bullet").tag(ManagementModel.Layout.list)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .help(Text("View"))
-                // U-06、D-39：可收起的右侧预览抽屉
-                Button {
-                    model.showsInspector.toggle()
-                } label: {
-                    Label("Preview Pane", systemImage: "sidebar.trailing")
-                }
-                .controlSize(.small)
-                .help(Text(model.showsInspector ? "Hide Preview Pane" : "Show Preview Pane"))
-                .accessibilityValue(Text(model.showsInspector ? "Shown" : "Hidden"))
-            }
-            ToolbarSpacer(.fixed)
-            ToolbarItem {
-                ToolbarSearchField(text: $model.query)
-            }
-        }
+        .modifier(ItemBrowserToolbar(model: model))
         .background {
             CommandFHandler()
                 .frame(width: 0, height: 0)
@@ -1287,6 +1245,72 @@ private struct CommandFHandler: NSViewRepresentable {
                 if let match = firstEditableTextField(in: subview) { return match }
             }
             return nil
+        }
+    }
+}
+
+/// 管理窗口内容区的工具栏。macOS 26 起和搜索框之间留一个固定间隔（`ToolbarSpacer`）；
+/// macOS 14、15 没有它，工具栏项按系统默认间距排列（D-107）。工具栏内容里的 `#available` 要 macOS 14.5，
+/// 所以在视图层面分开。
+private struct ItemBrowserToolbar: ViewModifier {
+    @Bindable var model: ManagementModel
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            content.toolbar {
+                actions
+                ToolbarSpacer(.fixed)
+                ToolbarItem {
+                    ToolbarSearchField(text: $model.query)
+                }
+            }
+        } else {
+            content.toolbar {
+                actions
+                ToolbarItem {
+                    ToolbarSearchField(text: $model.query)
+                }
+            }
+        }
+    }
+
+    @ToolbarContentBuilder private var actions: some ToolbarContent {
+        ToolbarItemGroup {
+            // ST-27：只在库和集合中新建，新的条目放在这里
+            if model.section == .library || model.currentCollection != nil {
+                Button {
+                    model.perform(.newText(model.currentCollection))
+                } label: {
+                    Label("New Text", systemImage: "square.and.pencil")
+                }
+                .controlSize(.small)
+                .help(Text("New Text"))
+            }
+            // U-06：紧凑筛选菜单（类型 / 存储方式 / 分类 / 来源 / 时间）
+            ManagementFilterMenu(model: model)
+                .controlSize(.small)
+        }
+        ToolbarItemGroup {
+            if model.layout == .grid {
+                SortMenu(model: model)
+                    .controlSize(.small)
+            }
+            Picker("View", selection: $model.layout) {
+                Label("Grid", systemImage: "square.grid.2x2").tag(ManagementModel.Layout.grid)
+                Label("List", systemImage: "list.bullet").tag(ManagementModel.Layout.list)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .help(Text("View"))
+            // U-06、D-39：可收起的右侧预览抽屉
+            Button {
+                model.showsInspector.toggle()
+            } label: {
+                Label("Preview Pane", systemImage: "sidebar.trailing")
+            }
+            .controlSize(.small)
+            .help(Text(model.showsInspector ? "Hide Preview Pane" : "Show Preview Pane"))
+            .accessibilityValue(Text(model.showsInspector ? "Shown" : "Hidden"))
         }
     }
 }

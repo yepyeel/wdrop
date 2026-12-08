@@ -25,6 +25,9 @@ struct SettingsForm<Content: View>: View {
     @State private var scroll = SettingsScrollState()
     /// 标题栏的高度：页面名称滚上去后停在它的中间。
     @State private var titlebarHeight: CGFloat = 40
+    /// macOS 14、15 计算滚动距离用：滚动区域顶部的安全区域。
+    @State private var scrollInsetTop: CGFloat = 0
+    private static var scrollSpace: String { "SettingsForm.scroll" }
 
     init(_ page: SettingsPage, @ViewBuilder content: () -> Content) {
         self.page = page
@@ -61,19 +64,17 @@ struct SettingsForm<Content: View>: View {
             .padding(.top, 4)
             .padding(.bottom, 28)
             .background { OverlayScrollerStyle() }
+            .modifier(
+                LegacyScrollOffsetReader(space: Self.scrollSpace) { minY in
+                    updateScrollOffset(scrollInsetTop - minY)
+                })
         }
         .onGeometryChange(for: CGFloat.self) {
             $0.size.width
         } action: {
             width = $0
         }
-        .onScrollGeometryChange(for: CGFloat.self) {
-            $0.contentOffset.y + $0.contentInsets.top
-        } action: { _, offset in
-            // 名称停进标题栏之后不用再更新
-            let offset = min(offset, 200)
-            if offset != scroll.offset { scroll.offset = offset }
-        }
+        .modifier(ScrollOffsetObserver(space: Self.scrollSpace, insetTop: $scrollInsetTop, action: updateScrollOffset))
         // 滚到上面的内容渐隐，不被直接切断
         .overlay(alignment: .top) {
             LinearGradient(
@@ -85,7 +86,7 @@ struct SettingsForm<Content: View>: View {
         .overlay(alignment: .topLeading) {
             SettingsPageTitle(
                 title: page.title, scroll: scroll, leading: max(0, (width - contentWidth) / 2) + 4,
-                titlebarHeight: titlebarHeight)
+                titlebarHeight: titlebarHeight, fadesBeforeDocking: Self.fadesPageTitle)
         }
         // 滚动区域从标题栏下面开始（D-61）：设置页的标题栏不画底色（见 ManagementWindowController），
         // 内容不滚到窗口按钮那一行，上方只有页面的底色。
@@ -95,6 +96,65 @@ struct SettingsForm<Content: View>: View {
             $0.safeAreaInsets.top
         } action: {
             if $0 > 0 { titlebarHeight = $0 }
+        }
+    }
+
+    /// D-107：macOS 14、15 没有 `.toolbar(removing: .title)`，标题栏一直显示窗口标题（页面名称），
+    /// 页面名称滚上去时一边缩小一边淡出，不停进标题栏，避免和窗口标题叠在一起。
+    private static var fadesPageTitle: Bool {
+        if #available(macOS 26, *), !LegacyUI.isForced { return false }
+        return true
+    }
+
+    private func updateScrollOffset(_ offset: CGFloat) {
+        // 名称停进标题栏之后不用再更新
+        let offset = min(offset, 200)
+        if offset != scroll.offset { scroll.offset = offset }
+    }
+}
+
+/// 滚动了多少：macOS 26 起直接读滚动视图的几何信息。macOS 14、15 用 `LegacyScrollOffsetReader`
+/// 读内容在滚动视图坐标系里的位置，这里只给滚动视图命名坐标系并记下顶部的安全区域。
+private struct ScrollOffsetObserver: ViewModifier {
+    let space: String
+    @Binding var insetTop: CGFloat
+    let action: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            content
+                .onScrollGeometryChange(for: CGFloat.self) {
+                    $0.contentOffset.y + $0.contentInsets.top
+                } action: { _, offset in
+                    action(offset)
+                }
+        } else {
+            content
+                .coordinateSpace(.named(space))
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.safeAreaInsets.top
+                } action: {
+                    insetTop = $0
+                }
+        }
+    }
+}
+
+/// macOS 14、15：滚动内容顶边在滚动视图坐标系里的位置。静止在顶部时等于顶部的安全区域，往下滚动时减小。
+private struct LegacyScrollOffsetReader: ViewModifier {
+    let space: String
+    let action: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            content
+        } else {
+            content
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.frame(in: .named(space)).minY
+                } action: {
+                    action($0)
+                }
         }
     }
 }
@@ -152,6 +212,8 @@ struct SettingsPageTitle: View {
     /// 大标题的左边到内容区左边的距离。
     let leading: CGFloat
     let titlebarHeight: CGFloat
+    /// macOS 14、15：标题栏里已有窗口标题，滚到顶时淡出而不是停进标题栏。
+    var fadesBeforeDocking = false
 
     var body: some View {
         // 滚动区域从标题栏下面 1 pt 开始
@@ -169,6 +231,7 @@ struct SettingsPageTitle: View {
             .offset(
                 x: leading + (Self.dockedLeading - leading) * progress, y: center - Self.lineHeight / 2
             )
+            .opacity(fadesBeforeDocking ? 1 - progress : 1)
             .accessibilityAddTraits(.isHeader)
             .allowsHitTesting(false)
     }
@@ -211,15 +274,35 @@ struct SettingsSection<Content: View, Accessory: View, Footer: View>: View {
             }
             SettingsCard { content }
             // 说明按条件显示时可能为空，这时不留间距
-            Group(subviews: footer) { subviews in
-                if !subviews.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) { subviews }
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 4)
+            if #available(macOS 26, *), !LegacyUI.isForced {
+                Group(subviews: footer) { subviews in
+                    if !subviews.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) { subviews }
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
                 }
+            } else {
+                _VariadicView.Tree(LegacySettingsFooter()) { footer }
             }
+        }
+    }
+}
+
+/// macOS 14、15 没有 `Group(subviews:)`，用 `_VariadicView` 取得子视图列表（D-107）。
+/// 带下划线的接口只用在这两个系统上，它们的系统框架不会再变。
+private struct LegacySettingsFooter: _VariadicView_MultiViewRoot {
+    func body(children: _VariadicView.Children) -> some View {
+        if !children.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(children) { $0 }
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
         }
     }
 }
@@ -233,24 +316,51 @@ struct SettingsCard<Content: View>: View {
     }
 
     var body: some View {
-        Group(subviews: content) { subviews in
-            if !subviews.isEmpty {
-                let shape = RoundedRectangle(cornerRadius: SettingsStyle.cardRadius, style: .continuous)
-                VStack(spacing: 0) {
-                    ForEach(subviews) { subview in
-                        if subview.id != subviews.first?.id {
-                            Divider().padding(.horizontal, SettingsStyle.rowInset)
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            Group(subviews: content) { subviews in
+                if !subviews.isEmpty {
+                    let shape = RoundedRectangle(cornerRadius: SettingsStyle.cardRadius, style: .continuous)
+                    VStack(spacing: 0) {
+                        ForEach(subviews) { subview in
+                            if subview.id != subviews.first?.id {
+                                Divider().padding(.horizontal, SettingsStyle.rowInset)
+                            }
+                            subview
+                                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                                .padding(.horizontal, SettingsStyle.rowInset)
+                                .padding(.vertical, SettingsStyle.rowVerticalPadding)
                         }
-                        subview
-                            .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
-                            .padding(.horizontal, SettingsStyle.rowInset)
-                            .padding(.vertical, SettingsStyle.rowVerticalPadding)
                     }
+                    .background(SettingsStyle.card, in: shape)
+                    .overlay { shape.strokeBorder(SettingsStyle.cardBorder, lineWidth: 0.5) }
+                    .shadow(color: .black.opacity(0.03), radius: 2, y: 1)
                 }
-                .background(SettingsStyle.card, in: shape)
-                .overlay { shape.strokeBorder(SettingsStyle.cardBorder, lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.03), radius: 2, y: 1)
             }
+        } else {
+            _VariadicView.Tree(LegacySettingsCard()) { content }
+        }
+    }
+}
+
+/// macOS 14、15：同上，用 `_VariadicView` 取得每一行（D-107）。
+private struct LegacySettingsCard: _VariadicView_MultiViewRoot {
+    func body(children: _VariadicView.Children) -> some View {
+        if !children.isEmpty {
+            let shape = RoundedRectangle(cornerRadius: SettingsStyle.cardRadius, style: .continuous)
+            VStack(spacing: 0) {
+                ForEach(children) { child in
+                    if child.id != children.first?.id {
+                        Divider().padding(.horizontal, SettingsStyle.rowInset)
+                    }
+                    child
+                        .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                        .padding(.horizontal, SettingsStyle.rowInset)
+                        .padding(.vertical, SettingsStyle.rowVerticalPadding)
+                }
+            }
+            .background(SettingsStyle.card, in: shape)
+            .overlay { shape.strokeBorder(SettingsStyle.cardBorder, lineWidth: 0.5) }
+            .shadow(color: .black.opacity(0.03), radius: 2, y: 1)
         }
     }
 }

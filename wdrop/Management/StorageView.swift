@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Core
+import GRDB
 import OSLog
 import Storage
 import SwiftUI

@@ -18,7 +18,7 @@ extension AppDatabase {
     }
 
     /// 等待提取的条目数；数据库变化时给出新的值。
-    public func observeExtractionBacklog() -> some AsyncSequence<Int, any Error> {
+    public func observeExtractionBacklog() -> AsyncValueObservation<Int> {
         ValueObservation.tracking { db in try Item.filter(Self.needsExtraction).fetchCount(db) }
             .removeDuplicates()
             .values(in: writer)

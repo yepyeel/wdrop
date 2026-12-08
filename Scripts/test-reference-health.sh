@@ -18,6 +18,7 @@ xcrun swiftc -swift-version 6 -default-isolation MainActor -parse-as-library \
     -L "$products" -lwdropkit -lsqlite3 \
     "$repo_root/wdrop/Sheet/PreviewLoader.swift" \
     "$repo_root/wdrop/Sheet/CodeHighlighting.swift" \
+    "$repo_root/wdrop/Sheet/RichTextDocument.swift" \
     "$repo_root/wdrop/Shared/Color+Appearance.swift" \
     "$repo_root/wdrop/Shared/ApplicationIcon.swift" \
     "$repo_root/wdrop/App/ReferenceHealthMonitor.swift" \

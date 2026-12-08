@@ -191,8 +191,7 @@ private struct GuideCard: View {
                 Label {
                     Text("Drag wdrop into the list above")
                 } icon: {
-                    Image(systemName: "arrow.up")
-                        .symbolEffect(.wiggle.up, options: .repeat(.periodic(delay: 1.5)))
+                    GuideArrow()
                 }
                 .font(.headline)
                 Text("If it's listed, turn on its switch.")
@@ -206,6 +205,36 @@ private struct GuideCard: View {
             .buttonStyle(.borderless)
             .help(Text("Close"))
             .accessibilityLabel(Text("Close"))
+        }
+    }
+}
+
+/// 卡片上指向系统设置列表的箭头。
+private struct GuideArrow: View {
+    /// macOS 14、15 每隔这么久跳一下，和 macOS 26 的周期动画节奏相近。
+    private static let interval: Duration = .seconds(2)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var bounces = 0
+
+    var body: some View {
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            Image(systemName: "arrow.up")
+                .symbolEffect(.wiggle.up, options: .repeat(.periodic(delay: 1.5)))
+        } else {
+            // D-107：macOS 14、15 没有 wiggle 和周期重复，按固定间隔触发一次 bounce；减弱动态效果时保持静止。
+            Image(systemName: "arrow.up")
+                .symbolEffect(.bounce.up, value: bounces)
+                .task(id: reduceMotion) {
+                    guard !reduceMotion else { return }
+                    while true {
+                        do {
+                            try await Task.sleep(for: Self.interval)
+                        } catch {
+                            return
+                        }
+                        bounces &+= 1
+                    }
+                }
         }
     }
 }

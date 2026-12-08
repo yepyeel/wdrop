@@ -43,9 +43,7 @@ struct ConfirmationView: View {
         .padding(20)
         .frame(width: 400)
         // 按住卡片的空白处拖动窗口；按钮仍然响应点击
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .gesture(WindowDragGesture())
-        .allowsWindowActivationEvents(true)
+        .windowDraggable(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .floatingCard(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(FloatingCard.shadowMargin)
     }

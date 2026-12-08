@@ -400,7 +400,7 @@ public struct ItemSearch: Sendable, Equatable {
 
 extension AppDatabase {
     /// 搜索结果；数据库变化时重新搜索（SE-01）。
-    public func observe(_ search: ItemSearch) -> some AsyncSequence<[Item], any Error> {
+    public func observe(_ search: ItemSearch) -> AsyncValueObservation<[Item]> {
         ValueObservation.tracking { db in
             try search.fetch(db)
         }
@@ -409,7 +409,7 @@ extension AppDatabase {
     }
 
     /// 筛选菜单的选项和数量（SE-03）；数据库变化时重新统计。
-    public func observeFacets(_ search: ItemSearch) -> some AsyncSequence<ItemFacets, any Error> {
+    public func observeFacets(_ search: ItemSearch) -> AsyncValueObservation<ItemFacets> {
         ValueObservation.tracking { db in
             try search.facets(db)
         }
@@ -430,7 +430,7 @@ extension AppDatabase {
     }
 
     /// SH-20：底部栏只观察卡片所需的文本开头和字数，不统计全部结果或查询列表用的格式大小。
-    public func observeCardRows(_ search: ItemSearch) -> some AsyncSequence<[ItemRow], any Error> {
+    public func observeCardRows(_ search: ItemSearch) -> AsyncValueObservation<[ItemRow]> {
         ValueObservation.tracking { db in
             try search.fetchRows(db, size: "0")
         }
@@ -439,7 +439,7 @@ extension AppDatabase {
     }
 
     /// MW-01、CB-35：管理窗口中的行和结果的总数；数据库变化时重新读取。
-    public func observeRows(_ search: ItemSearch) -> some AsyncSequence<ItemRows, any Error> {
+    public func observeRows(_ search: ItemSearch) -> AsyncValueObservation<ItemRows> {
         ValueObservation.tracking { db in
             ItemRows(rows: try search.fetchRows(db), totalCount: try search.count(db))
         }

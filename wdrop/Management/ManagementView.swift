@@ -67,11 +67,24 @@ struct ManagementView: View {
 /// 设置页的名称显示在页面里（D-61），工具栏上不再重复；窗口本身的标题不变。
 private struct KeepsToolbar: ViewModifier {
     func body(content: Content) -> some View {
-        content
-            .toolbar {
-                ToolbarSpacer(.flexible)
-            }
-            .toolbar(removing: .title)
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            content
+                .toolbar {
+                    ToolbarSpacer(.flexible)
+                }
+                .toolbar(removing: .title)
+        } else {
+            // D-107：macOS 14、15 用一个看不见的工具栏项占位。没有 `.toolbar(removing: .title)`，
+            // 工具栏照常显示窗口标题；设置页里的页面名称滚动时淡出，不停进标题栏（见 SettingsForm）。
+            content
+                .toolbar {
+                    ToolbarItem(placement: .automatic) {
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
     }
 }
 
