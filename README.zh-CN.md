@@ -19,7 +19,7 @@
   <a href="https://github.com/yepyeel/wdrop/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/yepyeel/wdrop/ci.yml?branch=main&label=CI" alt="CI 状态" />
   </a>
-  <img src="https://img.shields.io/badge/macOS-26%2B-black?logo=apple" alt="macOS 26+" />
+  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License" />
@@ -36,7 +36,7 @@
 
 前往 [**GitHub Releases**](https://github.com/yepyeel/wdrop/releases/latest) 下载最新的已公证 `.dmg` 安装包。
 
-> **系统要求**：macOS 26 或更高版本（Apple 芯片 / Intel 通用版）。
+> **系统要求**：macOS 14 或更高版本（Apple 芯片 / Intel 通用版）。
 
 ## 界面预览
 
@@ -87,8 +87,8 @@ wdrop **不收集任何使用数据**，仅在以下 4 种明确场景下发起�
 
 ### 环境要求
 
-- macOS 26 或更高版本
-- 安装含 Swift 6.2 工具链的 Xcode
+- Xcode 26 或更高版本（含 Swift 6.2 工具链）
+- 构建出的 App 可在 macOS 14 或更高版本上运行
 
 ### 快速开始（无需 Apple 开发者账号）
 

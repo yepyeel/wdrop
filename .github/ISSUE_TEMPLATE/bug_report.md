@@ -19,6 +19,6 @@ What you expected to happen.
 
 ## Environment
 
-- **macOS version:** (e.g. macOS 26.0)
+- **macOS version:** (e.g. macOS 14.7 or macOS 26.1)
 - **wdrop version:** (Settings → General → About)
 - **Mac architecture:** Apple Silicon / Intel

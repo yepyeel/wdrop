@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **wdrop**!
 
 ## Development Setup
 
-1. Clone the repository and open `wdrop.xcodeproj` in Xcode (macOS 26+, Swift 6.2+).
+1. Clone the repository and open `wdrop.xcodeproj` in Xcode 26 or later (Swift 6.2+). The app itself runs on macOS 14+.
 2. Out of the box, the project uses ad-hoc signing (`Config/Base.xcconfig`) so you can build and run immediately.
 3. Optional: copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and add your `DEVELOPMENT_TEAM` if you want macOS TCC permissions (Accessibility, Pasteboard) to persist across rebuilds.
 
@@ -17,6 +17,7 @@ Thank you for your interest in contributing to **wdrop**!
   ```bash
   swift format -i -r wdrop wdrop-mcp Packages/wdropkit/Package.swift Packages/wdropkit/Sources Packages/wdropkit/Tests
   ```
+- **macOS 14 Support:** The deployment target is macOS 14. Wrap macOS 26-only UI (Liquid Glass, `WindowDragGesture`, new toolbar APIs, …) in `if #available(macOS 26, *), !LegacyUI.isForced` and give macOS 14 and 15 a fallback (see `wdrop/Shared/LegacyUI.swift`). To preview the fallback on a newer Mac, run `defaults write com.yepyeel.wdrop.dev debug.forcesLegacyUI -bool YES` and relaunch the Debug build.
 - **No Unnecessary Dependencies:** Keep third-party dependencies minimal; open an issue to discuss before adding any new dependency.
 - **Safety & Privacy:** Never expose internal library blob paths directly to external apps, never silently discard user files, and never introduce unannounced network requests.
 

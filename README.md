@@ -19,7 +19,7 @@
   <a href="https://github.com/yepyeel/wdrop/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/yepyeel/wdrop/ci.yml?branch=main&label=CI" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/macOS-26%2B-black?logo=apple" alt="macOS 26+" />
+  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License" />
@@ -36,7 +36,7 @@ Your content stays on your Mac by default. No account, no telemetry.
 
 Download the latest Apple-notarized `.dmg` from [**GitHub Releases**](https://github.com/yepyeel/wdrop/releases/latest).
 
-> **Requirements:** macOS 26 or later (Apple Silicon & Intel Universal binary).
+> **Requirements:** macOS 14 or later (Apple Silicon & Intel Universal binary).
 
 ## Preview
 
@@ -87,8 +87,8 @@ wdrop collects **zero usage data**. It only initiates network requests in four e
 
 ### Prerequisites
 
-- macOS 26 or later
-- Xcode with Swift 6.2 toolchain
+- Xcode 26 or later with the Swift 6.2 toolchain
+- The app you build runs on macOS 14 or later
 
 ### Quick Start (No Apple Developer Account Required)
 

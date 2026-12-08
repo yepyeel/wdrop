@@ -2,6 +2,20 @@
 
 这里的内容会显示在 App 的更新窗口和 GitHub Releases。
 
+## Unreleased
+
+### 简体中文
+
+#### 新增
+
+- 支持 macOS 14 Sonoma 及更高版本
+
+### English
+
+#### Added
+
+- wdrop now runs on macOS 14 Sonoma and later
+
 ## 1.3.12 - 2026-12-08
 
 ### 简体中文
