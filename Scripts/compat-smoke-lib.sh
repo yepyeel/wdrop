@@ -126,13 +126,18 @@ window_visible() { window_info "$1" && [[ $(window_field "$1" visible) == true ]
 
 # require_window <身份> <截图名> [状态的正则] [标题的正则]
 # 窗口必须找到、可见并截到图；给了正则时状态和标题也要匹配。不符合时计为失败，不会改截别的窗口。
+# 窗口可能稍后才出现（如授权引导要等系统设置打开）：最多等 window_timeout 秒（默认 5）让它变为可见。
 require_window() {
     local role=$1 name=$2 detail=${3:-} title=${4:-}
-    local base="${smoke_temp}wdrop-window-$role"
-    if ! window_info "$role"; then
-        failed "${name}：App 没有回应 $role 窗口检查"
-        return 1
-    fi
+    local base="${smoke_temp}wdrop-window-$role" deadline=$((SECONDS + ${window_timeout:-5}))
+    while :; do
+        if ! window_info "$role"; then
+            failed "${name}：App 没有回应 $role 窗口检查"
+            return 1
+        fi
+        [[ $(window_field "$role" visible) == true || $SECONDS -ge $deadline ]] && break
+        sleep 0.5
+    done
     [[ -n $smoke_results ]] && cp "$base.json" "$smoke_results/screens/$name.json"
     [[ -n $smoke_results && -s $base.png ]] && cp "$base.png" "$smoke_results/screens/$name.png"
     local found visible captured actual_detail actual_title

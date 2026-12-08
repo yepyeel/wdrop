@@ -142,8 +142,9 @@ session() {
     send closeWindows 1
     if ((allow_system_changes)); then
         # 会打开系统设置
-        send startAccessibilityGuide 4
-        require_window guide 12-accessibility-guide
+        send startAccessibilityGuide 2
+        # 引导卡片要等系统设置的窗口出现后才显示，第一次打开系统设置可能比较慢
+        window_timeout=20 require_window guide 12-accessibility-guide
     else
         note "SKIP 授权引导：会打开系统设置，需要 CI 或 --allow-system-changes"
     fi
