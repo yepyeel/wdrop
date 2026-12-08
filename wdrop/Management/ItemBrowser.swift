@@ -42,7 +42,6 @@ struct ItemBrowser: View {
             }
         }
         .animation(reduceMotion ? .easeInOut(duration: 0.18) : .snappy(duration: 0.22), value: model.showsInspector)
-        .searchable(text: $model.query, placement: .toolbar, prompt: Text("Search"))
         .toolbar {
             ToolbarItemGroup {
                 // ST-27：只在库和集合中新建，新的条目放在这里
@@ -52,20 +51,24 @@ struct ItemBrowser: View {
                     } label: {
                         Label("New Text", systemImage: "square.and.pencil")
                     }
+                    .controlSize(.small)
                     .help(Text("New Text"))
                 }
                 // U-06：紧凑筛选菜单（类型 / 存储方式 / 分类 / 来源 / 时间）
                 ManagementFilterMenu(model: model)
+                    .controlSize(.small)
             }
             ToolbarItemGroup {
                 if model.layout == .grid {
                     SortMenu(model: model)
+                        .controlSize(.small)
                 }
                 Picker("View", selection: $model.layout) {
                     Label("Grid", systemImage: "square.grid.2x2").tag(ManagementModel.Layout.grid)
                     Label("List", systemImage: "list.bullet").tag(ManagementModel.Layout.list)
                 }
                 .pickerStyle(.segmented)
+                .controlSize(.small)
                 .help(Text("View"))
                 // U-06、D-39：可收起的右侧预览抽屉
                 Button {
@@ -73,9 +76,19 @@ struct ItemBrowser: View {
                 } label: {
                     Label("Preview Pane", systemImage: "sidebar.trailing")
                 }
+                .controlSize(.small)
                 .help(Text(model.showsInspector ? "Hide Preview Pane" : "Show Preview Pane"))
                 .accessibilityValue(Text(model.showsInspector ? "Shown" : "Hidden"))
             }
+            ToolbarSpacer(.fixed)
+            ToolbarItem {
+                ToolbarSearchField(text: $model.query)
+            }
+        }
+        .background {
+            CommandFHandler()
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
         }
         .task(id: model.request) {
             guard let request = model.request else { return }
@@ -1193,5 +1206,87 @@ private struct StatusBar: View {
             return "Showing \(model.result.rows.count) of \(total) items"
         }
         return "^[\(total) item](inflect: true)"
+    }
+}
+
+/// 紧凑工具栏用的搜索框：配合 `.unifiedCompact` 的 24 pt 胶囊尺寸，使图标和字号与小尺寸工具栏按钮比例一致。
+private struct ToolbarSearchField: View {
+    @Binding var text: String
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(text: $text, prompt: Text("Search")) {
+                Text("Search")
+            }
+            .textFieldStyle(.plain)
+            .font(.system(size: 11.5))
+            .focused($isFocused)
+            .onExitCommand {
+                if !text.isEmpty {
+                    text = ""
+                } else {
+                    isFocused = false
+                }
+            }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    isFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Clear"))
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(width: 210, height: 24)
+        .contentShape(Capsule())
+        .onTapGesture {
+            isFocused = true
+        }
+    }
+}
+
+/// 监听管理窗口中的 ⌘F，聚焦工具栏中的搜索输入框。
+private struct CommandFHandler: NSViewRepresentable {
+    func makeNSView(context: Context) -> HandlerView { HandlerView() }
+    func updateNSView(_ view: HandlerView, context: Context) {}
+
+    final class HandlerView: NSView {
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard flags == .command, event.charactersIgnoringModifiers?.lowercased() == "f",
+                let window, focusToolbarSearchField(in: window)
+            else {
+                return super.performKeyEquivalent(with: event)
+            }
+            return true
+        }
+
+        private func focusToolbarSearchField(in window: NSWindow) -> Bool {
+            guard let toolbar = window.toolbar else { return false }
+            for item in toolbar.items {
+                guard let view = item.view, let field = firstEditableTextField(in: view) else { continue }
+                window.makeFirstResponder(field)
+                return true
+            }
+            return false
+        }
+
+        private func firstEditableTextField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            for subview in view.subviews {
+                if let match = firstEditableTextField(in: subview) { return match }
+            }
+            return nil
+        }
     }
 }
