@@ -3,7 +3,40 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".swift-format"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/assets/**"
+      - ".github/workflows/release.yml"
+      - "Config/Local.xcconfig.example"
+      - "Design/**"
+      - "Scripts/release.sh"
+      - "Scripts/make-dmg.sh"
+      - "Scripts/dmg-layout.py"
+      - "Scripts/generate-icons.py"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".swift-format"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/assets/**"
+      - ".github/workflows/release.yml"
+      - "Config/Local.xcconfig.example"
+      - "Design/**"
+      - "Scripts/release.sh"
+      - "Scripts/make-dmg.sh"
+      - "Scripts/dmg-layout.py"
+      - "Scripts/generate-icons.py"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
