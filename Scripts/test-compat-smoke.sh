@@ -5,7 +5,8 @@
 #   3. 已有另一个 wdrop 实例时，open 失败不能当成启动成功；结束和调试命令只作用于本次副本，另一个实例不受影响
 #   4. 要求的窗口没有打开时判定失败，打开后通过；并行检查时没有回应的副本拿不到另一份回执
 #   5. 「减少透明度」原来是开、关或未设置时，正常结束和中断后都恢复原状；两次运行同时开始时依次进行，
-#      结束后仍是原值；要求这项检查时开不了算失败（都用临时偏好域代替系统偏好）
+#      结束后仍是原值；有遗留锁（已退出的进程号，或持有者被 kill -9）时同时启动两份也依次进行；
+#      不持有锁的运行释放不掉别人的锁；要求这项检查时开不了算失败（都用临时偏好域代替系统偏好）
 #   6. 有另一个实例在运行、偏好原来是开时，完整运行一次冒烟：另一个实例仍在，偏好仍是开
 # 会启动 App 副本。第 2 项会改动剪贴板，只在 CI 上运行；第 6 项会打开系统设置，只在 CI 上或带
 # --allow-system-changes 时运行。
@@ -231,31 +232,23 @@ for original in 1 0 unset; do
     expect $([[ $(pref) == "$original" ]] && echo 0 || echo 1) "原值 ${original}：中断后恢复（实际 $(pref)）"
 done
 
-# 两次运行同时开始：用运行锁依次进行，各自恢复，结束后仍是原值（并行不加锁时会交错成开）
-defaults write "$test_domain" reduceTransparency -bool false
-serial_run() {  # <记录文件>
+# 运行锁：（可选）等到同一个起跑时间，拿到锁后记下开始时间，把偏好改成开，过一会儿恢复，记下结束时间（epoch）
+lock_worker() {  # <记录文件> [持有秒数] [起跑的 epoch]
     WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" bash -c '
         source "$1/Scripts/compat-smoke-lib.sh"
         trap smoke_cleanup EXIT
+        [[ -n $4 ]] && perl -MTime::HiRes=time,sleep -e "sleep(\$ARGV[0] - time) if \$ARGV[0] > time" "$4"
         acquire_smoke_lock || exit 1
-        echo "start $(python3 -c "import time; print(time.time())")" >> "$2"
+        echo "start $(now_epoch)" >> "$2"
         set_reduce_transparency true
-        sleep 2
+        sleep "$3"
         restore_reduce_transparency
-        echo "end $(python3 -c "import time; print(time.time())")" >> "$2"
-    ' _ "$repo" "$1"
+        echo "end $(now_epoch)" >> "$2"
+    ' _ "$repo" "$1" "${2:-2}" "${3:-}"
 }
-serial_run "$work/serial-1" &
-first_job=$!
-serial_run "$work/serial-2" &
-second_job=$!
-wait "$first_job"
-first_code=$?
-wait "$second_job"
-second_code=$?
-expect $([[ $first_code == 0 && $second_code == 0 ]] && echo 0 || echo 1) "两次运行都拿到了运行锁"
-expect $([[ $(pref) == 0 ]] && echo 0 || echo 1) "两次运行同时开始，结束后偏好仍是原来的关（实际 $(pref)）"
-python3 - "$work/serial-1" "$work/serial-2" <<'PY'
+# 两份记录的时间段不重叠时返回 0
+non_overlapping() {
+    python3 - "$1" "$2" <<'PY'
 import sys
 spans = []
 for path in sys.argv[1:]:
@@ -264,7 +257,99 @@ for path in sys.argv[1:]:
 (a, b), (c, d) = sorted(spans)
 sys.exit(0 if b <= c else 1)
 PY
+}
+
+# 两次运行同时开始：用运行锁依次进行，各自恢复，结束后仍是原值（并行不加锁时会交错成开）
+defaults write "$test_domain" reduceTransparency -bool false
+lock_worker "$work/serial-1" &
+first_job=$!
+lock_worker "$work/serial-2" &
+second_job=$!
+wait "$first_job"
+first_code=$?
+wait "$second_job"
+second_code=$?
+expect $([[ $first_code == 0 && $second_code == 0 ]] && echo 0 || echo 1) "两次运行都拿到了运行锁"
+expect $([[ $(pref) == 0 ]] && echo 0 || echo 1) "两次运行同时开始，结束后偏好仍是原来的关（实际 $(pref)）"
+non_overlapping "$work/serial-1" "$work/serial-2"
 expect $? "两次运行没有同时改偏好（时间段不重叠）"
+
+# 遗留锁：上一次运行被强制结束后，两份新运行同时启动。只能有一份进入改偏好的区域，两份都正常退出后偏好仍是原值。
+# 单数组用记着已退出进程号的锁文件，双数组让一个真的拿着锁的进程被 kill -9。两份对齐到同一个起跑时间，
+# 并在等待中加随机延迟（WDROP_SMOKE_LOCK_JITTER），不依赖机器快慢：「先看持有者是否已退出、再删锁」那种实现
+# 在这里大约一半的组会同时进入。
+dead_pid() {
+    sleep 60 &
+    local pid=$!
+    kill -9 "$pid"
+    wait "$pid" 2> /dev/null
+    echo "$pid"
+}
+stale_serial=0
+stale_pref=0
+stale_rounds=10
+for round in $(seq 1 "$stale_rounds"); do
+    defaults write "$test_domain" reduceTransparency -bool false
+    rm -f "$work/stale-a" "$work/stale-b"
+    if ((round % 2)); then
+        : >> "$smoke_lock"
+        dead_pid > "$smoke_lock.owner"
+    else
+        WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" bash -c '
+            source "$1/Scripts/compat-smoke-lib.sh"
+            acquire_smoke_lock || exit 1
+            # 持有锁的是这个 bash；等待用的 sleep 不继承锁，进程号记下来，持有者被结束后由测试收掉
+            sleep 60 9>&- &
+            echo $! > "$2"
+            wait
+        ' _ "$repo" "$work/holder-sleep.pid" > /dev/null 2>&1 &
+        holder_job=$!
+        for _ in $(seq 1 40); do
+            [[ $(cat "$smoke_lock.owner" 2> /dev/null) == "$holder_job" ]] && break
+            sleep 0.1
+        done
+        kill -9 "$holder_job"
+        wait "$holder_job" 2> /dev/null
+        kill "$(cat "$work/holder-sleep.pid" 2> /dev/null)" 2> /dev/null
+    fi
+    go=$(perl -MTime::HiRes=time -e 'printf "%.3f", time + 0.4')
+    WDROP_SMOKE_LOCK_JITTER=1 lock_worker "$work/stale-a" 0.5 "$go" &
+    job_a=$!
+    WDROP_SMOKE_LOCK_JITTER=1 lock_worker "$work/stale-b" 0.5 "$go" &
+    job_b=$!
+    wait "$job_a"
+    code_a=$?
+    wait "$job_b"
+    code_b=$?
+    if [[ $code_a == 0 && $code_b == 0 ]] && non_overlapping "$work/stale-a" "$work/stale-b"; then
+        stale_serial=$((stale_serial + 1))
+    fi
+    [[ $(pref) == 0 ]] && stale_pref=$((stale_pref + 1))
+done
+expect $((stale_serial == stale_rounds ? 0 : 1)) \
+    "遗留锁（已退出的进程号或被 kill -9 的持有者）时同时启动两份：每组都依次进行（${stale_serial}/${stale_rounds}）"
+expect $((stale_pref == stale_rounds ? 0 : 1)) \
+    "遗留锁时两份都正常退出后偏好仍是原来的关（${stale_pref}/${stale_rounds}）"
+
+# 不持有锁的运行调用释放，碰不到别人持有的锁：持有者还在时，第三份在 2 秒内拿不到锁
+lock_worker "$work/holder" 4 &
+holder_job=$!
+for _ in $(seq 1 40); do
+    grep -q start "$work/holder" 2> /dev/null && break
+    sleep 0.1
+done
+WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" bash -c '
+    source "$1/Scripts/compat-smoke-lib.sh"
+    release_smoke_lock
+' _ "$repo"
+WDROP_SMOKE_LOCK_TIMEOUT=2 WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" bash -c '
+    source "$1/Scripts/compat-smoke-lib.sh"
+    acquire_smoke_lock
+' _ "$repo" > /dev/null 2>&1
+third_code=$?
+wait "$holder_job"
+expect $((third_code != 0 ? 0 : 1)) "非持有者调用释放后，持有者的锁仍在（第三份拿不到锁）"
+expect $([[ $(pref) == 0 ]] && echo 0 || echo 1) "持有者结束后偏好仍是原来的关（实际 $(pref)）"
 
 # 两次冒烟重叠运行（只跑「减少透明度」这一段）：第一次拿到运行锁之后再启动第二次，第二次必须等第一次结束；
 # 两次都通过，偏好仍是原值
@@ -274,12 +359,11 @@ both_runs() {  # <结果目录>
 }
 both_runs "$work/both-1" &
 run_one=$!
-for _ in $(seq 1 60); do
-    holder=$(cat "$smoke_lock/pid" 2> /dev/null)
-    [[ -n $holder ]] && kill -0 "$holder" 2> /dev/null && break
+for _ in $(seq 1 120); do
+    grep -q "拿到运行锁" "$work/both-1/summary.txt" 2> /dev/null && break
     sleep 0.5
 done
-expect $([[ -n ${holder:-} ]] && echo 0 || echo 1) "第一次冒烟拿到了运行锁（进程 ${holder:-无}）"
+expect $(grep -q "拿到运行锁" "$work/both-1/summary.txt" 2> /dev/null && echo 0 || echo 1) "第一次冒烟拿到了运行锁"
 both_runs "$work/both-2" &
 run_two=$!
 wait "$run_one"
@@ -290,11 +374,11 @@ expect $([[ $code_one == 0 && $code_two == 0 ]] && echo 0 || echo 1) "同时启�
 expect $(grep -q "等它结束" "$work/both-2/summary.txt" && echo 0 || echo 1) "后启动的一次等前一次结束"
 python3 - "$work/both-1/summary.txt" "$work/both-2/summary.txt" <<'PY'
 import re, sys
-# 第二次拿到锁的时间不早于第一次释放锁的时间
+# 第二次拿到锁的时间不早于第一次释放锁的时间（比较 epoch，跨日也不会比错）
 first, second = (open(path).read() for path in sys.argv[1:])
-released = re.search(r"释放运行锁（(\d+:\d+:\d+)）", first)
-acquired = re.search(r"拿到运行锁（进程 \d+，(\d+:\d+:\d+)）", second)
-sys.exit(0 if released and acquired and acquired.group(1) >= released.group(1) else 1)
+released = re.search(r"释放运行锁（[^）]*epoch ([0-9.]+)）", first)
+acquired = re.search(r"拿到运行锁（[^）]*epoch ([0-9.]+)）", second)
+sys.exit(0 if released and acquired and float(acquired.group(1)) >= float(released.group(1)) else 1)
 PY
 expect $? "第一次结束后第二次才拿到运行锁"
 if [[ $code_one != 0 || $code_two != 0 ]] || ! grep -q "等它结束" "$work/both-2/summary.txt"; then

@@ -200,40 +200,52 @@ check_helper() {
 # MARK: - 同一用户只运行一次
 
 # 系统偏好、剪贴板和屏幕焦点是同一用户共享的：同一时间只允许一次冒烟运行，后来的一次等前一次结束。
-smoke_lock="${smoke_temp}wdrop-compat-smoke.lock"
+# 用系统的文件锁（flock）：锁属于本次运行打开的文件描述符 9，进程退出时（包括被强制结束）由系统释放，
+# 不会留下需要删除才能接管的遗留锁；释放时只关闭自己的描述符，碰不到别的运行持有的锁。
+# 锁文件本身从不删除。持有者的进程号另写在 .owner 里，只用于提示。
+smoke_lock="${smoke_temp}wdrop-compat-smoke.flock"
 smoke_lock_owned=0
+
+# 带小数的 Unix 时间，用来比较两次运行拿锁、放锁的先后（跨日也不会比错）
+now_epoch() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+
+# 对描述符 9 试一次排他锁，拿到返回 0。锁记在描述符 9 指向的打开文件上，perl 退出后仍由本 shell 持有
+try_smoke_lock() {
+    perl -e 'use Fcntl qw(:flock); open(my $fh, ">&=", 9) or exit 2; exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1)'
+}
 
 # acquire_smoke_lock [进程号]：拿到锁时返回 0；最多等 WDROP_SMOKE_LOCK_TIMEOUT 秒（默认 1200）
 acquire_smoke_lock() {
     local owner=${1:-$$} deadline=$((SECONDS + ${WDROP_SMOKE_LOCK_TIMEOUT:-1200})) holder waited=0
-    while ! mkdir "$smoke_lock" 2> /dev/null; do
-        holder=$(cat "$smoke_lock/pid" 2> /dev/null)
-        if [[ -n $holder ]] && ! kill -0 "$holder" 2> /dev/null; then
-            rm -rf "$smoke_lock"  # 上一次运行已经退出，锁是遗留的
-            continue
-        fi
-        if [[ -z $holder ]] && [[ -n $(find "$smoke_lock" -maxdepth 0 -mmin +1 2> /dev/null) ]]; then
-            rm -rf "$smoke_lock"  # 建了锁却没写进程号就退出了
-            continue
-        fi
+    ((smoke_lock_owned)) && return 0
+    if ! exec 9>> "$smoke_lock"; then
+        failed "打不开运行锁文件：$smoke_lock"
+        return 1
+    fi
+    while ! try_smoke_lock; do
+        holder=$(cat "$smoke_lock.owner" 2> /dev/null)
+        # 只给自测用：在等待中加随机延迟，放大并发时的先后差异，检查互斥不依赖时机
+        [[ -n ${WDROP_SMOKE_LOCK_JITTER:-} ]] && sleep "0.$((RANDOM % 3))"
         if ((SECONDS >= deadline)); then
+            exec 9>&-
             failed "等另一次冒烟运行（进程 ${holder:-?}）结束超时"
             return 1
         fi
         ((waited)) || note "另一次冒烟运行（进程 ${holder:-?}）还没结束，等它结束"
         waited=1
-        sleep 1
+        sleep 0.5
     done
-    echo "$owner" > "$smoke_lock/pid"
+    echo "$owner" > "$smoke_lock.owner"
     smoke_lock_owned=1
-    note "拿到运行锁（进程 ${owner}，$(date +%H:%M:%S)）"
+    note "拿到运行锁（进程 ${owner}，$(date '+%F %T')，epoch $(now_epoch)）"
 }
 
+# 只关闭自己的描述符；没拿到锁时什么都不做
 release_smoke_lock() {
     ((smoke_lock_owned)) || return 0
-    rm -rf "$smoke_lock"
+    note "释放运行锁（$(date '+%F %T')，epoch $(now_epoch)）"
     smoke_lock_owned=0
-    note "释放运行锁（$(date +%H:%M:%S)）"
+    exec 9>&-
 }
 
 # MARK: - 系统偏好

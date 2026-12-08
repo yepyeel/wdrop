@@ -58,7 +58,8 @@ major=$(sw_vers -productVersion | cut -d. -f1)
 probe() {  # <名字> <命令…>
     local name=$1
     shift
-    if "$@" > "$smoke_results/$name.log" 2>&1; then
+    # 9>&-：探针不继承运行锁的描述符，脚本被强制结束时锁不会被还在跑的探针拖住
+    if "$@" > "$smoke_results/$name.log" 2>&1 9>&-; then
         pass "$name: $(grep -E '^PASS' "$smoke_results/$name.log" | tail -1)"
     else
         failed "$name: $(grep -m1 -E '^FAIL|error' "$smoke_results/$name.log")"
