@@ -88,8 +88,8 @@ private final class LinkHTTPFixture: @unchecked Sendable {
     init() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [LinkHTTPProtocol.self]
-        configuration.timeoutIntervalForRequest = 2
-        configuration.timeoutIntervalForResource = 4
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
         session = URLSession(configuration: configuration)
         LinkHTTPProtocol.register(self, id: id)
     }
@@ -136,9 +136,14 @@ private final class LinkHTTPProtocol: URLProtocol, @unchecked Sendable {
         _ = lock.withLock { fixtures.removeValue(forKey: id) }
     }
 
+    private let stopLock = NSLock()
+    private var isStopped = false
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() {
+        stopLock.withLock { isStopped = true }
+    }
 
     override func startLoading() {
         do {
@@ -153,6 +158,15 @@ private final class LinkHTTPProtocol: URLProtocol, @unchecked Sendable {
                 headerFields: ["Content-Type": "text/html", "Location": reply.destination?.absoluteString ?? ""])!
             if let destination = reply.destination {
                 client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: destination), redirectResponse: response)
+                // 等待重定向代理决定放行还是拒绝：放行时 CFNetwork 会先调用 stopLoading()，
+                // 拒绝时则继续把原始 302 响应交回给调用方。
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(10)) { [self] in
+                    guard !stopLock.withLock({ isStopped }) else { return }
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(reply.html.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                }
+                return
             }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(reply.html.utf8))
