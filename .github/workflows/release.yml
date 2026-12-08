@@ -1,0 +1,241 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.3.12)"
+        required: true
+        type: string
+      build_number:
+        description: "Optional CFBundleVersion (auto-increments from Sparkle appcast if left blank)"
+        required: false
+        type: string
+      revision:
+        description: "Optional same-version build revision (0 for first build)"
+        required: false
+        default: "0"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      skip_sparkle:
+        description: "Skip updating Sparkle appcast repository"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    env:
+      KEYCHAIN_PATH: ${{ runner.temp }}/wdrop-release.keychain-db
+      ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+      SPARKLE_KEY_PATH: ${{ runner.temp }}/sparkle_ed_key
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version and build number
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build_number }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$VERSION' (expected SemVer like 1.3.12)"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          REVISION="${INPUT_REVISION:-0}"
+
+          if [[ -n "$INPUT_BUILD" ]]; then
+            BUILD_NUMBER="$INPUT_BUILD"
+          else
+            # Auto-increment from live Sparkle appcast so updates never regress
+            BUILD_NUMBER=$(python3 - <<'PY'
+          import os, re, urllib.request
+          url = os.environ.get("UPDATE_FEED_URL", "").strip()
+          latest = 24
+          if url:
+              try:
+                  xml = urllib.request.urlopen(url, timeout=15).read().decode("utf-8", errors="ignore")
+                  nums = [int(m) for m in re.findall(r"<sparkle:version>(\d+)</sparkle:version>", xml)]
+                  if nums:
+                      latest = max(latest, max(nums))
+              except Exception:
+                  pass
+          run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          print(max(latest + 1, run_num + 24))
+          PY
+            )
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: version=$VERSION tag=$TAG build=$BUILD_NUMBER revision=$REVISION"
+
+      - name: Run unit tests
+        run: |
+          bash Scripts/test-build-isolation.sh
+          swift test --package-path Packages/wdropkit
+
+      - name: Import Developer ID certificate
+        env:
+          CERT_P12_BASE64: ${{ secrets.DEVELOPER_ID_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          if [[ -z "$CERT_P12_BASE64" ]]; then
+            echo "::error::Missing secret DEVELOPER_ID_CERT_P12_BASE64"
+            exit 1
+          fi
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+          echo "$CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT_PATH"
+
+      - name: Prepare notarization credentials
+        id: notary
+        env:
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          if [[ -n "$ASC_KEY_P8_BASE64" ]]; then
+            echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$ASC_KEY_PATH"
+            chmod 600 "$ASC_KEY_PATH"
+            echo "use_asc=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_asc=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, sign, package DMG, and notarize
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
+          UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          if [[ "${{ steps.notary.outputs.use_asc }}" != "true" ]]; then
+            unset ASC_KEY_PATH
+          fi
+          zsh Scripts/release.sh \
+            "${{ steps.meta.outputs.version }}" \
+            "${{ steps.meta.outputs.build_number }}" \
+            "${{ steps.meta.outputs.revision }}"
+
+      - name: Prepare release notes and checksum
+        id: notes
+        run: |
+          DMG=".build/release/${{ steps.meta.outputs.version }}/wdrop-${{ steps.meta.outputs.version }}.dmg"
+          SHA=$(shasum -a 256 "$DMG" | awk '{print $1}')
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+          python3 - "${{ steps.meta.outputs.version }}" "$SHA" > "${RUNNER_TEMP}/release-notes.md" <<'PY'
+          import re, sys
+          version, sha = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          match = re.search(rf"^## {re.escape(version)}\b.*?\n([\s\S]*?)(?=^## |\Z)", text, re.M)
+          body = match.group(1).strip() if match else f"Release v{version}."
+          print(body)
+          print()
+          print("---")
+          print(f"- **macOS 26 or later** (Apple Silicon & Intel Universal binary)")
+          print("- Signed with Developer ID and notarized by Apple")
+          print()
+          print("### Checksum (SHA-256)")
+          print("```text")
+          print(f"{sha}  wdrop-{version}.dmg")
+          print("```")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          DMG="${{ steps.notes.outputs.dmg }}"
+          FLAGS=()
+          if [[ "${{ inputs.prerelease }}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" --clobber
+            gh release edit "$TAG" --title "wdrop $VERSION" --notes-file "${RUNNER_TEMP}/release-notes.md" "${FLAGS[@]}"
+          else
+            gh release create "$TAG" "$DMG" --title "wdrop $VERSION" --notes-file "${RUNNER_TEMP}/release-notes.md" "${FLAGS[@]}"
+          fi
+
+      - name: Update Sparkle appcast (optional)
+        if: inputs.skip_sparkle != true && inputs.prerelease != true
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          UPDATES_REPO_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
+          UPDATES_REPO: ${{ vars.UPDATES_REPO }}
+        run: |
+          if [[ -z "$SPARKLE_PRIVATE_KEY" || -z "$UPDATES_REPO_TOKEN" || -z "$UPDATES_REPO" ]]; then
+            echo "Skipping Sparkle appcast update (SPARKLE_PRIVATE_KEY / UPDATES_REPO_TOKEN / UPDATES_REPO not configured)."
+            exit 0
+          fi
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          DMG="${{ steps.notes.outputs.dmg }}"
+          UPDATES_DIR="${RUNNER_TEMP}/updates-repo"
+          STAGE_DIR="${RUNNER_TEMP}/appcast-stage"
+          GENERATE_APPCAST=".build/xcode/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
+
+          git clone "https://x-access-token:${UPDATES_REPO_TOKEN}@github.com/${UPDATES_REPO}.git" "$UPDATES_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp "$DMG" "$STAGE_DIR/"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$SPARKLE_KEY_PATH"
+          chmod 600 "$SPARKLE_KEY_PATH"
+
+          "$GENERATE_APPCAST" \
+            --ed-key-file "$SPARKLE_KEY_PATH" \
+            --download-url-prefix "https://github.com/${{ github.repository }}/releases/download/${TAG}/" \
+            -o "$UPDATES_DIR/appcast.xml" \
+            "$STAGE_DIR"
+
+          git -C "$UPDATES_DIR" config user.name "github-actions[bot]"
+          git -C "$UPDATES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$UPDATES_DIR" add appcast.xml
+          if ! git -C "$UPDATES_DIR" diff --cached --quiet; then
+            git -C "$UPDATES_DIR" commit -m "release: wdrop ${VERSION}"
+            git -C "$UPDATES_DIR" push
+          fi
+
+      - name: Clean up temporary credentials
+        if: always()
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f "$ASC_KEY_PATH" "$SPARKLE_KEY_PATH" "${RUNNER_TEMP}/developer-id.p12"

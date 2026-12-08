@@ -54,10 +54,21 @@ struct LibrarySafetyTests {
         String(decoding: try Data(contentsOf: url), as: UTF8.self)
     }
 
-    private func wait(_ semaphore: DispatchSemaphore, seconds: Double = 5) async -> DispatchTimeoutResult {
+    private func wait(_ semaphore: DispatchSemaphore, seconds: Double = 10) async -> DispatchTimeoutResult {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
+            Thread.detachNewThread {
                 continuation.resume(returning: semaphore.wait(timeout: .now() + seconds))
+            }
+        }
+    }
+
+    /// 在独立系统线程上运行阻塞操作，避免信号量占满 Swift Concurrency 协作线程池。
+    private func runOnThread<T: Sendable>(_ work: @escaping @Sendable () throws -> T) -> Task<T, any Error> {
+        Task {
+            try await withCheckedThrowingContinuation { continuation in
+                Thread.detachNewThread {
+                    continuation.resume(with: Result { try work() })
+                }
             }
         }
     }
@@ -386,13 +397,13 @@ struct LibrarySafetyTests {
         store.isOnLibraryVolume = { url, _ in
             if url.lastPathComponent == "b.txt" {
                 paused.signal()
-                guard resume.wait(timeout: .now() + 5) == .success else { throw StorageError.notFound }
+                guard resume.wait(timeout: .now() + 15) == .success else { throw StorageError.notFound }
             }
             return true
         }
         let importing = Library(database: f.database, store: store)
         let cleaner = f.library
-        let importTask = Task.detached {
+        let importTask = runOnThread {
             if let original {
                 try importing.moveIntoLibrary(original)
                 return try #require(try importing.database.item(id: original.id))
@@ -401,7 +412,7 @@ struct LibrarySafetyTests {
         }
         defer { resume.signal() }
         #expect(await wait(paused) == .success)
-        let cleanupTask = Task.detached {
+        let cleanupTask = runOnThread {
             cleanupStarted.signal()
             defer { cleanupFinished.signal() }
             try cleaner.cleanUp()
@@ -439,22 +450,22 @@ struct LibrarySafetyTests {
         let finished = DispatchSemaphore(value: 0)
         let store = f.store
         let library = f.library
-        let operation = Task.detached {
+        let operation = runOnThread {
             store.withExclusiveAccess {
                 locked.signal()
-                _ = release.wait(timeout: .now() + 5)
+                _ = release.wait(timeout: .now() + 15)
             }
         }
         defer { release.signal() }
         #expect(await wait(locked) == .success)
-        let check = Task.detached {
+        let check = runOnThread {
             defer { finished.signal() }
             return try library.checkHealth(of: item)
         }
-        #expect(await wait(finished, seconds: 1) == .success)
+        #expect(await wait(finished, seconds: 2) == .success)
         release.signal()
         #expect(try await check.value == .ok)
-        await operation.value
+        try await operation.value
     }
 
     @Test func healthResultCannotOverwriteConversionOrRelocation() throws {
