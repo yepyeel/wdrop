@@ -196,25 +196,25 @@ jobs:
             gh release create "$TAG" "$DMG" --title "wdrop $VERSION" --notes-file "${RUNNER_TEMP}/release-notes.md" "${FLAGS[@]}"
           fi
 
-      - name: Update Sparkle appcast (optional)
+      - name: Update Sparkle appcast (gh-pages)
         if: inputs.skip_sparkle != true && inputs.prerelease != true
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-          UPDATES_REPO_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
-          UPDATES_REPO: ${{ vars.UPDATES_REPO }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ -z "$SPARKLE_PRIVATE_KEY" || -z "$UPDATES_REPO_TOKEN" || -z "$UPDATES_REPO" ]]; then
-            echo "Skipping Sparkle appcast update (SPARKLE_PRIVATE_KEY / UPDATES_REPO_TOKEN / UPDATES_REPO not configured)."
+          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo "Skipping Sparkle appcast update (SPARKLE_PRIVATE_KEY not configured)."
             exit 0
           fi
           VERSION="${{ steps.meta.outputs.version }}"
           TAG="${{ steps.meta.outputs.tag }}"
           DMG="${{ steps.notes.outputs.dmg }}"
-          UPDATES_DIR="${RUNNER_TEMP}/updates-repo"
+          PAGES_DIR="${RUNNER_TEMP}/gh-pages"
           STAGE_DIR="${RUNNER_TEMP}/appcast-stage"
           GENERATE_APPCAST=".build/xcode/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
 
-          git clone "https://x-access-token:${UPDATES_REPO_TOKEN}@github.com/${UPDATES_REPO}.git" "$UPDATES_DIR"
+          git clone --branch gh-pages --single-branch \
+            "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "$PAGES_DIR"
           mkdir -p "$STAGE_DIR"
           cp "$DMG" "$STAGE_DIR/"
           printf '%s' "$SPARKLE_PRIVATE_KEY" > "$SPARKLE_KEY_PATH"
@@ -223,15 +223,15 @@ jobs:
           "$GENERATE_APPCAST" \
             --ed-key-file "$SPARKLE_KEY_PATH" \
             --download-url-prefix "https://github.com/${{ github.repository }}/releases/download/${TAG}/" \
-            -o "$UPDATES_DIR/appcast.xml" \
+            -o "$PAGES_DIR/appcast.xml" \
             "$STAGE_DIR"
 
-          git -C "$UPDATES_DIR" config user.name "github-actions[bot]"
-          git -C "$UPDATES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C "$UPDATES_DIR" add appcast.xml
-          if ! git -C "$UPDATES_DIR" diff --cached --quiet; then
-            git -C "$UPDATES_DIR" commit -m "release: wdrop ${VERSION}"
-            git -C "$UPDATES_DIR" push
+          git -C "$PAGES_DIR" config user.name "github-actions[bot]"
+          git -C "$PAGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$PAGES_DIR" add appcast.xml
+          if ! git -C "$PAGES_DIR" diff --cached --quiet; then
+            git -C "$PAGES_DIR" commit -m "release: wdrop ${VERSION}"
+            git -C "$PAGES_DIR" push origin gh-pages
           fi
 
       - name: Clean up temporary credentials
