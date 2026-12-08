@@ -192,6 +192,8 @@ transparency() {
     fi
     note "已开启减少透明度（原值：${saved_transparency}）"
     if launch_app; then
+        # 新副本第一次启动会打开首次启动窗口，先关掉，和会话那一段一致
+        send closeWindows
         send toggleSheet 1.5
         if ! ((seeded)); then
             send seedClipboardCards 1

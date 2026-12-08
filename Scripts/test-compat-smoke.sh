@@ -266,13 +266,20 @@ sys.exit(0 if b <= c else 1)
 PY
 expect $? "两次运行没有同时改偏好（时间段不重叠）"
 
-# 真的同时启动两次冒烟（只跑「减少透明度」这一段）：后一次等前一次结束，两次都通过，偏好仍是原值
+# 两次冒烟重叠运行（只跑「减少透明度」这一段）：第一次拿到运行锁之后再启动第二次，第二次必须等第一次结束；
+# 两次都通过，偏好仍是原值
 both_runs() {  # <结果目录>
     env -u CI WDROP_SMOKE_STAGES=transparency WDROP_SMOKE_PREFERENCE_DOMAIN="$test_domain" \
         bash "$repo/Scripts/run-compat-smoke.sh" "$tools" "$1" --allow-system-changes > "$1.log" 2>&1
 }
 both_runs "$work/both-1" &
 run_one=$!
+for _ in $(seq 1 60); do
+    holder=$(cat "$smoke_lock/pid" 2> /dev/null)
+    [[ -n $holder ]] && kill -0 "$holder" 2> /dev/null && break
+    sleep 0.5
+done
+expect $([[ -n ${holder:-} ]] && echo 0 || echo 1) "第一次冒烟拿到了运行锁（进程 ${holder:-无}）"
 both_runs "$work/both-2" &
 run_two=$!
 wait "$run_one"
@@ -280,8 +287,20 @@ code_one=$?
 wait "$run_two"
 code_two=$?
 expect $([[ $code_one == 0 && $code_two == 0 ]] && echo 0 || echo 1) "同时启动的两次冒烟都通过（${code_one}、${code_two}）"
-expect $(cat "$work/both-1/summary.txt" "$work/both-2/summary.txt" | grep -q "等它结束" && echo 0 || echo 1) \
-    "后启动的一次等前一次结束"
+expect $(grep -q "等它结束" "$work/both-2/summary.txt" && echo 0 || echo 1) "后启动的一次等前一次结束"
+python3 - "$work/both-1/summary.txt" "$work/both-2/summary.txt" <<'PY'
+import re, sys
+# 第二次拿到锁的时间不早于第一次释放锁的时间
+first, second = (open(path).read() for path in sys.argv[1:])
+released = re.search(r"释放运行锁（(\d+:\d+:\d+)）", first)
+acquired = re.search(r"拿到运行锁（进程 \d+，(\d+:\d+:\d+)）", second)
+sys.exit(0 if released and acquired and acquired.group(1) >= released.group(1) else 1)
+PY
+expect $? "第一次结束后第二次才拿到运行锁"
+if [[ $code_one != 0 || $code_two != 0 ]] || ! grep -q "等它结束" "$work/both-2/summary.txt"; then
+    sed 's/^/    1: /' "$work/both-1/summary.txt"
+    sed 's/^/    2: /' "$work/both-2/summary.txt"
+fi
 expect $([[ $(pref) == 0 ]] && echo 0 || echo 1) "两次冒烟结束后偏好仍是原来的关（实际 $(pref)）"
 
 # 要求这项检查时（CI 或 --allow-system-changes），「减少透明度」开不了就算失败

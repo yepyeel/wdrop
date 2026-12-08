@@ -226,12 +226,14 @@ acquire_smoke_lock() {
     done
     echo "$owner" > "$smoke_lock/pid"
     smoke_lock_owned=1
+    note "拿到运行锁（进程 ${owner}，$(date +%H:%M:%S)）"
 }
 
 release_smoke_lock() {
     ((smoke_lock_owned)) || return 0
     rm -rf "$smoke_lock"
     smoke_lock_owned=0
+    note "释放运行锁（$(date +%H:%M:%S)）"
 }
 
 # MARK: - 系统偏好
