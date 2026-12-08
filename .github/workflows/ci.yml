@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    # wdrop targets macOS 26+ (Swift 6.2)
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check build isolation settings
+        run: bash Scripts/test-build-isolation.sh
+
+      - name: Run wdropkit unit tests
+        run: swift test --package-path Packages/wdropkit
+
+      - name: Build wdrop (Debug, ad-hoc signed)
+        run: |
+          xcodebuild -project wdrop.xcodeproj -scheme wdrop \
+            -destination "platform=macOS,arch=$(uname -m)" \
+            -derivedDataPath .build/xcode \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
+            build

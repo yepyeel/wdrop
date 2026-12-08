@@ -1,0 +1,10 @@
+// Default build settings for open-source builds.
+// Copy Config/Local.xcconfig.example to Config/Local.xcconfig to configure
+// your own Apple Development Team or Sparkle update feed.
+
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+UPDATE_FEED_URL =
+UPDATE_PUBLIC_KEY =
+
+#include? "Local.xcconfig"

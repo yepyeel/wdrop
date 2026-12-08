@@ -1,0 +1,477 @@
+# 更新日志 / Changelog
+
+这里的内容会显示在 App 的更新窗口和 GitHub Releases。
+
+## 1.3.11 - 2026-12-04
+
+### 简体中文
+
+#### 修复
+
+- 从「设置」切回「内容管理」时，切换滑块不再卡顿
+
+### English
+
+#### Fixed
+
+- The switcher slider no longer stutters when returning to Content from Settings
+
+## 1.3.10 - 2026-11-30
+
+### 简体中文
+
+#### 改进
+
+- 查看富文本时，行内代码显示圆角灰底
+- 查看文字时，字数和复制按钮改为底部悬浮胶囊，复制后大小不再跳动
+
+#### 修复
+
+- 从「设置」切回「内容管理」时，标题栏不再闪动
+
+### English
+
+#### Changed
+
+- Inline code in rich text now has a rounded gray background
+- Character count and Copy now float in a capsule when viewing text, with no size jump after copying
+
+#### Fixed
+
+- The title bar no longer flickers when switching from Settings to Manage
+
+## 1.3.9 - 2026-11-27
+
+### 简体中文
+
+#### 改进
+
+- 查看窗口的「用默认 App 打开」按钮不再显示两层轮廓
+- 查看窗口按原格式显示富文本，包括网页复制的内容
+- 底部栏多选条改用中性灰底，已选数量更醒目
+
+#### 修复
+
+- 粘贴为纯文本和搜索时，不再漏掉随附件或图片一起复制的文字
+
+### English
+
+#### Changed
+
+- The Open with Default App button in the View window no longer shows a double outline
+- The View window now shows rich text in its original formatting, including copied web content
+- Sheet selection bar now uses a neutral gray style with a clearer count
+
+#### Fixed
+
+- Plain text paste and search no longer miss text copied with attachments or images
+
+## 1.3.8 - 2026-11-25
+
+### 简体中文
+
+#### 改进
+
+- 改进底部栏多选条样式，快捷键提示和悬停反馈更清晰
+
+### English
+
+#### Changed
+
+- Refined the Sheet multi-select bar with cleaner shortcuts and hover highlights
+
+## 1.3.7 - 2026-11-24
+
+### 简体中文
+
+#### 改进
+
+- 底部栏多选时的快捷键提示更清晰
+
+### English
+
+#### Changed
+
+- Keyboard shortcuts are easier to read when selecting multiple items in the Sheet
+
+## 1.3.6 - 2026-11-24
+
+### 简体中文
+
+#### 新增
+
+- 管理窗口新增筛选菜单、空格查看、预览面板和底部批量操作栏
+- 存储空间页新增清理缓存按钮，点击最大条目可直接预览
+
+#### 改进
+
+- 独立查看新增色值对比度、网页详情、长文复制和图片透明底切换
+- 改进彻底删除确认、Agent 授权范围倒计时和首次引导完成页
+- 改进底部栏多选条、顺序角标、文件堆样式、投放底栏与标签栏
+
+### English
+
+#### Added
+
+- Added filters, Space preview, a preview pane, and a selection bar in Management
+- Clear thumbnail and expired export caches from Storage, and preview largest items
+
+#### Changed
+
+- Enhanced item viewer with color contrast, link details, full-text copy, and transparency toggle
+- Improved destructive confirmations, Agent approval scope and countdown, and onboarding finish screen
+- Refined Sheet multi-select bar, order badges, stack styling, drop footer, and tabs
+
+## 1.3.5 - 2026-11-20
+
+### 简体中文
+
+#### 修复
+
+- 底部栏两侧的阴影现在能完整显示
+
+### English
+
+#### Fixed
+
+- The shadow now extends fully along both sides of the Sheet
+
+## 1.3.4 - 2026-11-20
+
+### 简体中文
+
+#### 修复
+
+- 在底部栏搜索框中，⌘⌫ 和 ⌘Z 只编辑搜索词
+
+### English
+
+#### Fixed
+
+- ⌘⌫ and ⌘Z now edit only the search text in the Sheet search field
+
+## 1.3.3 - 2026-11-11
+
+### 简体中文
+
+#### 改进
+
+- 从左上角主菜单打开底部栏、进入设置或检查更新
+
+### English
+
+#### Changed
+
+- Open the Sheet, access settings, or check for updates from the macOS app menu
+
+## 1.3.2 - 2026-11-10
+
+### 简体中文
+
+#### 改进
+
+- 重新设计管理窗口侧边栏和设置页，存储空间按区域和类型显示占比
+
+### English
+
+#### Changed
+
+- Redesigned the management window sidebar and Settings pages, with usage breakdown in Storage
+
+## 1.3.1 - 2026-11-09
+
+### 简体中文
+
+#### 改进
+
+- 点击整行标题即可展开或收起 Agent 权限和排除名单
+
+### English
+
+#### Changed
+
+- Expand or collapse Agent permissions and exclusions by clicking anywhere on their heading rows
+
+## 1.3.0 - 2026-11-09
+
+### 简体中文
+
+#### 新增
+
+- Agent 接入可一键配置、逐个授权读写并撤销会话权限
+
+### English
+
+#### Added
+
+- Configure MCP clients in one click, authorize agents individually, and revoke access for active sessions
+
+## 1.2.5 - 2026-11-09
+
+### 简体中文
+
+#### 改进
+
+- 管理窗口列表显示剪贴板图片时占用更少内存
+- 预览含多种格式的图片和富文本时占用更少内存
+- 底部栏显示大量长文本时占用更少内存
+
+#### 修复
+
+- 编辑卡片开着时，点击底部栏以外区域不再无法收起底部栏
+- 管理窗口的文字卡片不再把组合表情算成多个字
+
+### English
+
+#### Changed
+
+- The management window uses less memory when listing clipboard images
+- Image and rich text previews use less memory when items contain multiple formats
+- The Sheet uses less memory when showing many long text entries
+
+#### Fixed
+
+- The Sheet now closes on outside clicks while an edit card is open
+- Text cards in the management window count each combined emoji as one character
+
+## 1.2.4 - 2026-11-08
+
+### 简体中文
+
+#### 改进
+
+- 查看改为独立窗口，支持图片缩放、平移和文字选择
+
+#### 修复
+
+- 运行中的应用不再显示旧图标
+- 反复查看图片后，内存占用不再持续增加
+
+### English
+
+#### Changed
+
+- View items in an independent window with image zoom, pan, and text selection
+
+#### Fixed
+
+- The running app no longer shows an outdated icon
+- Repeated image previews no longer keep increasing memory use
+
+## 1.2.3 - 2026-11-07
+
+### 简体中文
+
+#### 改进
+
+- 重开底部栏同一标签时保留搜索和筛选
+- 底部栏和管理窗口关闭30秒后自动回收内存
+
+### English
+
+#### Changed
+
+- Reopening the same Sheet tab preserves your search and filters
+- Memory is reclaimed 30 seconds after closing both windows
+
+## 1.2.2 - 2026-11-07
+
+### 简体中文
+
+#### 改进
+
+- 待保存的剪贴板内容可临时存盘，保存失败可重试
+- 底部栏内容较多时，搜索结果切换更顺畅
+
+#### 修复
+
+- 减少长时间使用的内存占用，关闭图片预览后及时释放
+- 部分截图中的中文不再因文字识别错误而搜不到
+
+### English
+
+#### Changed
+
+- Pending clipboard items can be stored temporarily on disk and retried if saving fails
+- Smoother search result changes in the Sheet with many items
+
+#### Fixed
+
+- Reduced memory use during extended use and released images when closing previews
+- Chinese text in some screenshots is now searchable despite recognition errors
+
+## 1.2.1 - 2026-11-06
+
+### 简体中文
+
+#### 改进
+
+- 应用图标弧线和阴影更清晰，点阵更柔和
+
+### English
+
+#### Changed
+
+- App icon curves and shadows are clearer, with a softer dot pattern
+
+## 1.2.0 - 2026-11-06
+
+### 简体中文
+
+#### 新增
+
+- 通用设置可显示或隐藏菜单栏图标，隐藏后再次打开应用可恢复
+
+### English
+
+#### Added
+
+- Hide the menu bar icon in General settings, then reopen wdrop to access the toggle
+
+## 1.1.0 - 2026-11-06
+
+### 简体中文
+
+#### 改进
+
+- 应用和菜单栏换用弧口口袋图标
+- 敏感内容隐藏时，卡片名称统一打码
+- 自动检查更新间隔缩短为每 2 小时
+- 版本后的次数重新计数，首次不显示括号
+
+### English
+
+#### Changed
+
+- App and menu bar icons now use the curved pocket design
+- Card titles are now masked whenever sensitive content is hidden
+- Automatic update checks now run every 2 hours
+- Version counters restart for each version, with no parentheses on the first build
+
+## 1.0.4 - 2026-11-05
+
+### 简体中文
+
+#### 新增
+
+- 集合可以设置颜色，库中属于集合的卡片头部显示该颜色
+- 库和剪贴板中的文字、富文本、链接、颜色可以修改内容
+- 「库」菜单可以新建集合
+- 库中可以新建文本，入口在「库」菜单和管理窗口工具栏
+
+#### 改进
+
+- 库中的卡片不再显示来源 App 图标
+- 钉住到库的内容按加入库的时间排序，卡片显示加入时间
+- 重命名后卡片头部显示新名称
+
+#### 修复
+
+- 开启获取链接标题之前的链接，粘贴或钉住后不再联网获取
+
+### English
+
+#### Added
+
+- Collections can have a color, shown on the header of their cards in the Library
+- Text, rich text, links and colors in the Library and Clipboard can be edited
+- New collections can be created from the Library menu
+- New text can be added to the Library from its menu or the management window
+
+#### Changed
+
+- Cards in the Library no longer show the source app icon
+- Items pinned to the Library are sorted and dated by when they were added
+- A renamed item now shows its new name in the card header
+
+#### Fixed
+
+- Links copied before title fetching was enabled are no longer fetched after pasting or pinning
+
+## 0.1.3 - 2026-11-05
+
+### 简体中文
+
+#### 新增
+
+- 新增类目列表和模型页，可自定义类目并手动整理类目
+- 确认「整理类目」后，会把最多 60 个条目的摘要发给通用模型
+
+#### 改进
+
+- 智能分类默认不再包含剪贴板，钉住到库的条目按库的范围分类
+
+### English
+
+#### Added
+
+- Added Category List and Models pages, with custom categories
+- Suggest Categories sends up to 60 item summaries to your general model
+
+#### Changed
+
+- Smart classification no longer includes the clipboard by default; pinned items follow the Library setting
+
+## 0.1.2 - 2026-11-05
+
+### 简体中文
+
+#### 新增
+
+- 智能分类设置新增「打开控制台」，可在浏览器中管理 API Key 和账单
+
+#### 改进
+
+- 精简设置页：已有条目的分类操作收成一行，检查更新移到版本号旁
+- 默认开启自动检查更新，可在「通用」设置中关闭
+
+#### 修复
+
+- 智能分类的「高级」现在点整行都能展开收起
+- 剪贴板图片在列表和存储空间页不再显示空名称
+
+### English
+
+#### Added
+
+- Added Open Console to Smart Categories settings for managing API keys and billing
+
+#### Changed
+
+- Tidied Settings: existing-item actions fit on one row and Check for Updates sits beside the version
+- Update checks are now on by default and can be turned off in General settings
+
+#### Fixed
+
+- Advanced in Smart Categories settings now expands when you click anywhere on its row
+- Clipboard images no longer appear with a blank name in lists and Storage
+
+## 0.1.1 - 2026-11-04
+
+### 简体中文
+
+#### 改进
+
+- 管理窗口改为在「内容管理」和「设置」之间切换，侧边栏只显示当前区域
+- 设置按用途分组，智能分类的高级选项默认收起
+
+### English
+
+#### Changed
+
+- The management window now switches between Manage and Settings, with a focused sidebar
+- Settings are grouped by purpose, and advanced Smart Categories options start collapsed
+
+## 0.1.0 - 2026-11-04
+
+### 简体中文
+
+#### 新增
+
+- 第一个公开版本
+
+### English
+
+#### Added
+
+- First public release

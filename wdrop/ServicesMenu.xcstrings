@@ -1,0 +1,114 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Add to wdrop Shelf" : {
+      "comment" : "ST-06: Finder Services menu; must match NSMenuItem in Info.plist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add to wdrop Shelf"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放入 wdrop 暂存"
+          }
+        }
+      }
+    },
+    "Add to wdrop-beta Shelf" : {
+      "comment" : "ST-06, D-69: Finder Services menu of a non-production build; must match NSMenuItem in Info.plist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add to wdrop-beta Shelf"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放入 wdrop-beta 暂存"
+          }
+        }
+      }
+    },
+    "Add to wdrop-dev Shelf" : {
+      "comment" : "ST-06, D-69: Finder Services menu of a non-production build; must match NSMenuItem in Info.plist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add to wdrop-dev Shelf"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放入 wdrop-dev 暂存"
+          }
+        }
+      }
+    },
+    "Pin to wdrop Library" : {
+      "comment" : "ST-06: Finder Services menu; must match NSMenuItem in Info.plist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin to wdrop Library"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "钉住到 wdrop 库"
+          }
+        }
+      }
+    },
+    "Pin to wdrop-beta Library" : {
+      "comment" : "ST-06, D-69: Finder Services menu of a non-production build; must match NSMenuItem in Info.plist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin to wdrop-beta Library"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "钉住到 wdrop-beta 库"
+          }
+        }
+      }
+    },
+    "Pin to wdrop-dev Library" : {
+      "comment" : "ST-06, D-69: Finder Services menu of a non-production build; must match NSMenuItem in Info.plist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin to wdrop-dev Library"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "钉住到 wdrop-dev 库"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

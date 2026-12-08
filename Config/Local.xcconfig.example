@@ -1,0 +1,11 @@
+// Local signing & Sparkle configuration (gitignored).
+// Copy this file to Config/Local.xcconfig and fill in your values if you want
+// stable macOS TCC permissions across rebuilds or signed release updates.
+
+// Your Apple Developer Team ID (10-character identifier)
+// DEVELOPMENT_TEAM = YOUR_TEAM_ID
+// CODE_SIGN_IDENTITY = Apple Development
+
+// Optional: Sparkle auto-update feed URL and EdDSA public key
+// UPDATE_FEED_URL = https://example.com/appcast.xml
+// UPDATE_PUBLIC_KEY =

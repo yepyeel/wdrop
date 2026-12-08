@@ -1,0 +1,348 @@
+import AppKit
+import Observation
+import SwiftUI
+
+/// SH-12：使用 AppKit 原生滚动和捏合缩放；视图只持有一份已限额解码的图片。
+struct ZoomableImageView: NSViewRepresentable {
+    let image: NSImage
+
+    func makeNSView(context: Context) -> ImagePreviewCanvas { ImagePreviewCanvas(image: image) }
+
+    func updateNSView(_ view: ImagePreviewCanvas, context: Context) {
+        view.setImage(image)
+    }
+
+    static func dismantleNSView(_ view: ImagePreviewCanvas, coordinator: ()) {
+        view.scrollView.imageView.image = nil
+        view.scrollView.onZoom = nil
+    }
+}
+
+final class ImagePreviewCanvas: NSView {
+    let scrollView = ImagePreviewScrollView()
+    private let checkerboard = CheckerboardBackgroundView()
+    private let zoomState = ImagePreviewControls.State()
+
+    init(image: NSImage) {
+        super.init(frame: .zero)
+        checkerboard.isHidden = true
+        checkerboard.setAccessibilityElement(false)
+        // SH-12：操作提示仅供 VoiceOver 读取，图片区域悬停时不显示大块浮层。
+        scrollView.setAccessibilityHelp(String(localized: "Pinch to zoom. Scroll to pan; use the mouse wheel to zoom."))
+        // SH-12、U-05：上下胶囊共用 SwiftUI 的原生玻璃，支持点击百分比切 100% 及透明棋盘格背景切换。
+        let controls = NSHostingView(
+            rootView: ImagePreviewControls(
+                state: zoomState,
+                onZoomOut: { [weak self] in self?.scrollView.zoom(by: 0.8) },
+                onZoomIn: { [weak self] in self?.scrollView.zoom(by: 1.25) },
+                onToggleActualSize: { [weak self] in self?.scrollView.toggleActualSize() },
+                onFit: { [weak self] in self?.scrollView.zoomToFit() },
+                onToggleCheckerboard: { [weak self] in self?.toggleCheckerboard() }))
+        controls.sizingOptions = [.intrinsicContentSize]
+        controls.clipsToBounds = false
+        for view in [checkerboard, scrollView, controls] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            checkerboard.topAnchor.constraint(equalTo: topAnchor),
+            checkerboard.leadingAnchor.constraint(equalTo: leadingAnchor),
+            checkerboard.trailingAnchor.constraint(equalTo: trailingAnchor),
+            checkerboard.bottomAnchor.constraint(equalTo: bottomAnchor),
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            controls.heightAnchor.constraint(equalToConstant: 48),
+            controls.centerXAnchor.constraint(equalTo: centerXAnchor),
+            controls.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -20),
+        ])
+        scrollView.onZoom = { [weak zoomState] zoom in
+            zoomState?.magnification = zoom
+        }
+        setImage(image)
+    }
+
+    private func toggleCheckerboard() {
+        zoomState.showsCheckerboard.toggle()
+        checkerboard.isHidden = !zoomState.showsCheckerboard
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setImage(_ image: NSImage) {
+        guard scrollView.imageView.image !== image else { return }
+        // SH-12：直接重用已解码的位图，不为每种放大比例额外缓存一张图。
+        image.cacheMode = .never
+        scrollView.imageView.image = image
+        scrollView.imageView.frame = NSRect(origin: .zero, size: image.size)
+        scrollView.zoomToFit()
+    }
+}
+
+/// SH-12、U-05：原生控件与顶部共用玻璃背景；只观察缩放比例与棋盘格开关，不重复持有图片。
+private struct ImagePreviewControls: View {
+    @Observable
+    final class State {
+        var magnification: CGFloat = 1
+        var showsCheckerboard = false
+    }
+
+    let state: State
+    let onZoomOut: () -> Void
+    let onZoomIn: () -> Void
+    let onToggleActualSize: () -> Void
+    let onFit: () -> Void
+    let onToggleCheckerboard: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Button(action: onZoomOut) {
+                    Image(systemName: "minus.magnifyingglass")
+                        .frame(width: 32, height: 32)
+                        .contentShape(.capsule)
+                }
+                .help(Text("Zoom Out"))
+                .accessibilityLabel(Text("Zoom Out"))
+                Button(action: onToggleActualSize) {
+                    Text(Double(state.magnification), format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                        .frame(width: 56, height: 32)
+                        .contentShape(.capsule)
+                }
+                .help(Text("Actual Size"))
+                .accessibilityLabel(Text("Zoom"))
+                .accessibilityValue(
+                    Text(Double(state.magnification), format: .percent.precision(.fractionLength(0))))
+                Button(action: onZoomIn) {
+                    Image(systemName: "plus.magnifyingglass")
+                        .frame(width: 32, height: 32)
+                        .contentShape(.capsule)
+                }
+                .help(Text("Zoom In"))
+                .accessibilityLabel(Text("Zoom In"))
+            }
+            Divider()
+                .frame(height: 18)
+            Button(action: onFit) {
+                Text("Fit to Window")
+                    .frame(minWidth: 82, minHeight: 32)
+                    .contentShape(.capsule)
+            }
+            .help(Text("Fit to Window"))
+            Divider()
+                .frame(height: 18)
+            Button(action: onToggleCheckerboard) {
+                Image(systemName: "checkerboard.rectangle")
+                    .foregroundStyle(
+                        state.showsCheckerboard ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary)
+                    )
+                    .frame(width: 32, height: 32)
+                    .contentShape(.capsule)
+            }
+            .help(Text("Transparency Grid"))
+            .accessibilityLabel(Text("Transparency Grid"))
+            .accessibilityAddTraits(state.showsCheckerboard ? .isSelected : [])
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.primary)
+        .buttonStyle(.borderless)
+        .controlSize(.regular)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background { QuickLookGlassSurface() }
+        .fixedSize()
+    }
+}
+
+/// U-05：深浅色自适应的原生透明棋盘格背景层，方便查看透明 PNG 图标与素材。
+private final class CheckerboardBackgroundView: NSView {
+    private static let tileSize: CGFloat = 10
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        updatePattern()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePattern()
+    }
+
+    private func updatePattern() {
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let light = isDark ? NSColor(white: 0.24, alpha: 1) : NSColor(white: 0.96, alpha: 1)
+        let dark = isDark ? NSColor(white: 0.17, alpha: 1) : NSColor(white: 0.86, alpha: 1)
+        let side = Self.tileSize * 2
+        let pattern = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            light.setFill()
+            rect.fill()
+            dark.setFill()
+            NSRect(x: 0, y: 0, width: Self.tileSize, height: Self.tileSize).fill()
+            NSRect(x: Self.tileSize, y: Self.tileSize, width: Self.tileSize, height: Self.tileSize).fill()
+            return true
+        }
+        layer?.backgroundColor = NSColor(patternImage: pattern).cgColor
+    }
+}
+
+/// SH-12：高精度滚动（触控板/Magic Mouse）保留系统平移，普通鼠标滚轮缩放。
+final class ImagePreviewScrollView: NSScrollView {
+    let imageView = PannablePreviewImageView()
+    var onZoom: ((CGFloat) -> Void)?
+    private(set) var fitsWindow = true
+    private var previousSize = NSSize.zero
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        contentView = CenteredImageClipView()
+        drawsBackground = false
+        // SH-12：画布已经延伸到标题区，不再由 AppKit 额外插入一段标题栏高度的滚动内边距。
+        automaticallyAdjustsContentInsets = false
+        borderType = .noBorder
+        hasHorizontalScroller = true
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        scrollerStyle = .overlay
+        allowsMagnification = true
+        minMagnification = 0.01
+        maxMagnification = 16
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignCenter
+        imageView.isEditable = false
+        documentView = imageView
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func layout() {
+        super.layout()
+        guard bounds.size != previousSize else { return }
+        previousSize = bounds.size
+        if fitsWindow { zoomToFit() }
+    }
+
+    func zoomToFit() {
+        fitsWindow = true
+        let size = imageView.frame.size
+        guard size.width > 0, size.height > 0, contentSize.width > 0, contentSize.height > 0 else { return }
+        let factor = min((contentSize.width - 24) / size.width, (contentSize.height - 24) / size.height, 1)
+        setMagnification(max(minMagnification, factor), centeredAt: NSPoint(x: size.width / 2, y: size.height / 2))
+        onZoom?(magnification)
+    }
+
+    func zoom(by factor: CGFloat, at point: NSPoint? = nil) {
+        fitsWindow = false
+        let center = point ?? NSPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
+        setMagnification(min(maxMagnification, max(minMagnification, magnification * factor)), centeredAt: center)
+        onZoom?(magnification)
+    }
+
+    /// U-05：点击底部百分比在 100% 实际像素与适合窗口之间切换。
+    func toggleActualSize() {
+        if abs(magnification - 1) > 0.01 {
+            fitsWindow = false
+            let center = NSPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
+            setMagnification(1, centeredAt: center)
+            onZoom?(magnification)
+        } else {
+            zoomToFit()
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        fitsWindow = false
+        super.magnify(with: event)
+        onZoom?(magnification)
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        if fitsWindow {
+            zoom(by: 1 / magnification, at: contentView.convert(event.locationInWindow, from: nil))
+        } else {
+            zoomToFit()
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if !event.hasPreciseScrollingDeltas || event.modifierFlags.contains(.option) {
+            let delta = event.scrollingDeltaY
+            guard delta != 0 else { return }
+            let factor = exp(max(-1, min(1, delta * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08))))
+            zoom(by: factor, at: contentView.convert(event.locationInWindow, from: nil))
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if modifiers.subtracting(.shift) == .command {
+            switch event.charactersIgnoringModifiers {
+            case "+", "=": zoom(by: 1.25)
+            case "-": zoom(by: 0.8)
+            case "0": zoomToFit()
+            default: super.keyDown(with: event)
+            }
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
+/// SH-12：缩小的图片始终居中，放大后使用系统的滚动边界和滚动条。
+private final class CenteredImageClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        if let documentView {
+            if rect.width > documentView.frame.width {
+                rect.origin.x = (documentView.frame.width - rect.width) / 2
+            }
+            if rect.height > documentView.frame.height {
+                rect.origin.y = (documentView.frame.height - rect.height) / 2
+            }
+        }
+        return rect
+    }
+}
+
+final class PannablePreviewImageView: NSImageView {
+    private var lastPoint: NSPoint?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let scroll = enclosingScrollView as? ImagePreviewScrollView else { return }
+        window?.makeFirstResponder(scroll)
+        if event.clickCount == 2 {
+            lastPoint = nil
+            scroll.smartMagnify(with: event)
+        } else {
+            lastPoint = event.locationInWindow
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let scroll = enclosingScrollView, let lastPoint else { return }
+        let point = event.locationInWindow
+        let origin = scroll.contentView.bounds.origin
+        scroll.contentView.scroll(
+            to: NSPoint(
+                x: origin.x - (point.x - lastPoint.x) / scroll.magnification,
+                y: origin.y - (point.y - lastPoint.y) / scroll.magnification))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        self.lastPoint = point
+    }
+
+    override func mouseUp(with event: NSEvent) { lastPoint = nil }
+}

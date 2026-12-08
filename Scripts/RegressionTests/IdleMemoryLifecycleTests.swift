@@ -1,0 +1,271 @@
+import AppKit
+import Core
+import GRDB
+import Search
+import Storage
+
+/// SH-11：闲置计时、结果释放、重开恢复及迟到结果回归；不打开窗口或读取用户数据。
+@main
+enum IdleMemoryLifecycleTests {
+    private static var checks = 0
+
+    static func main() async throws {
+        _ = NSApplication.shared
+        await idleTimer()
+        try await listsReleaseAndRestore()
+        try await lateThumbnailCannotRefill()
+        sameTabKeepsSearch()
+        print("PASS: \(checks) idle memory lifecycle checks")
+    }
+
+    private static func idleTimer() async {
+        var sheetOpen = true
+        var managerOpen = false
+        var releases = 0
+        let controller = IdleMemoryController(
+            delay: .milliseconds(40), isInUse: { sheetOpen || managerOpen }, release: { releases += 1 })
+        controller.activityChanged()
+        try? await Task.sleep(for: .milliseconds(70))
+        expect(releases == 0, "底部栏打开时不释放")
+        sheetOpen = false
+        controller.activityChanged()
+        try? await Task.sleep(for: .milliseconds(10))
+        managerOpen = true
+        controller.activityChanged()
+        try? await Task.sleep(for: .milliseconds(70))
+        expect(releases == 0, "倒计时内打开管理窗口会取消释放")
+        managerOpen = false
+        controller.activityChanged()
+        await eventually { releases == 1 }
+        expect(controller.releaseCount == 1, "两个界面都关闭后执行一次释放")
+        try? await Task.sleep(for: .milliseconds(70))
+        expect(releases == 1, "闲置期间不重复释放")
+        sheetOpen = true
+        controller.activityChanged()
+        sheetOpen = false
+        controller.activityChanged()
+        await eventually { releases == 2 }
+        expect(controller.releaseCount == 2, "重新打开再关闭后重新计时")
+    }
+
+    private static func listsReleaseAndRestore() async throws {
+        let database = try AppDatabase.inMemory()
+        let root = URL.temporaryDirectory.appending(path: "wdrop-idle-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = Library(database: database, store: ContentStore(paths: AppPaths(root: root)))
+        _ = try database.insert(Item(zone: .library, kind: .text, title: "invoice A"))
+        let cards = SheetCards(library: library)
+        cards.filterSelection.kind = .text
+        let filter = SheetCards.Filter(
+            tab: .library, libraryView: .all, query: "invoice", filters: cards.filterSelection)
+        let oldCards = Task { await cards.observe(filter) }
+        let oldFacets = Task { await cards.observeFacets(filter) }
+        await eventually { cards.hasLoaded && !cards.facets.kinds.isEmpty }
+        expect(cards.items.count == 1, "底部栏已加载列表和筛选数量")
+        cards.suspend()
+        expect(cards.items.isEmpty && cards.facets.kinds.isEmpty && cards.selectedIDs.isEmpty, "释放底部栏条目、数量和选择")
+        expect(cards.filterSelection.kind == .text && cards.isSuspended, "释放保留筛选且停止观察")
+        cards.resume()
+        _ = try database.insert(Item(zone: .library, kind: .text, title: "invoice B"))
+        await oldCards.value
+        await oldFacets.value
+        expect(cards.items.isEmpty && cards.facets.kinds.isEmpty, "重开后旧观察结果不能把内容重新填回")
+        let freshCards = Task { await cards.observe(filter) }
+        await eventually { cards.hasLoaded }
+        expect(cards.items.count == 2, "重新加载包含闲置期间新增条目")
+        freshCards.cancel()
+        await freshCards.value
+
+        let collections = CollectionList(database: database)
+        let actions = ItemActions(
+            library: library, confirmation: ConfirmationController(), progressToast: ProgressToastController())
+        let manager = ManagementModel(
+            library: library, collections: collections, actions: actions, previews: cards.previews)
+        manager.isWindowOpen = true
+        manager.section = .library
+        manager.query = "invoice"
+        manager.sortOrder = [KeyPathComparator(\ItemRow.sortTitle, order: .forward)]
+        manager.showMore()
+        let oldManager = Task { await manager.observe(manager.request!) }
+        await eventually { manager.hasLoaded }
+        manager.isWindowOpen = false
+        manager.releaseIdleContent()
+        expect(manager.result.rows.isEmpty && !manager.hasLoaded && manager.isContentReleased, "管理窗口释放列表")
+        expect(manager.query == "invoice" && manager.section == .library, "管理窗口保留位置和搜索")
+        expect(
+            manager.sortOrder.first?.keyPath == \ItemRow.sortTitle && manager.sortOrder.first?.order == .forward,
+            "管理窗口保留排序")
+        expect(manager.limit == ManagementModel.pageSize, "闲置后从第一页恢复")
+        manager.isWindowOpen = true
+        _ = try database.insert(Item(zone: .library, kind: .text, title: "invoice C"))
+        await oldManager.value
+        expect(manager.result.rows.isEmpty, "重开后旧管理观察不能回填")
+        let freshManager = Task { await manager.observe(manager.request!) }
+        await eventually { manager.hasLoaded }
+        expect(manager.result.rows.map(\.item.title) == ["invoice A", "invoice B", "invoice C"], "重开按保留的搜索和排序加载最新结果")
+        freshManager.cancel()
+        await freshManager.value
+    }
+
+    private static func lateThumbnailCannotRefill() async throws {
+        let database = try AppDatabase.inMemory()
+        let root = URL.temporaryDirectory.appending(path: "wdrop-idle-image-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = Library(database: database, store: ContentStore(paths: AppPaths(root: root)))
+        let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let item = try database.saveClipboardItem(
+            Item(zone: .clipboard, kind: .image, title: "Generated image"),
+            representations: [
+                .init(itemIndex: 0, type: "public.png", data: bitmap.representation(using: .png, properties: [:])!)
+            ])
+        let loader = PreviewLoader(library: library)
+        weak let image = await loader.image(for: item)?.image
+        expect(image != nil && loader.thumbnailCacheStatistics.bytes > 0, "缩略图已被缓存持有")
+        loader.releaseIdleCaches()
+        expect(image == nil && loader.thumbnailCacheStatistics.bytes == 0, "闲置后缓存对象实际释放")
+        expect(await loader.image(for: item) == nil, "休眠期间不启动新缩略图请求")
+        loader.resumeLoading()
+        let blocker = DatabaseBlocker()
+        let hold = blocker.hold(database)
+        await blocker.waitUntilHeld()
+        var started = false
+        let pending = Task {
+            started = true
+            return await loader.image(for: item)
+        }
+        while !started { await Task.yield() }
+        loader.releaseIdleCaches()
+        loader.resumeLoading()
+        blocker.release()
+        await hold.value
+        let stale = await pending.value
+        expect(stale == nil && loader.thumbnailCacheStatistics.bytes == 0, "释放后立刻重开，旧缩略图结果不能回填")
+        let fresh = await loader.image(for: item)
+        expect(fresh != nil && loader.thumbnailCacheStatistics.bytes > 0, "重开后新请求正常生成缩略图")
+        await sharedImageLoads(library: library, item: item)
+    }
+
+    private static func sharedImageLoads(library: Library, item: Item) async {
+        let loader = PreviewLoader(library: library)
+        for cancellation in 0...2 {
+            loader.releaseIdleCaches()
+            loader.resumeLoading()
+            let blocker = DatabaseBlocker()
+            let hold = blocker.hold(library.database)
+            await blocker.waitUntilHeld()
+            let previousStarts = loader.imageLoadStartCount
+            var started = 0
+            let first = Task {
+                started += 1
+                return await loader.image(for: item)
+            }
+            let second = Task {
+                started += 1
+                return await loader.image(for: item)
+            }
+            while started < 2 { await Task.yield() }
+            expect(
+                loader.activeImageLoadCount == 1 && loader.imageLoadStartCount == previousStarts + 1,
+                "同 key 的两个调用方只启动一次解码")
+            if cancellation >= 1 { first.cancel() }
+            if cancellation == 2 { second.cancel() }
+            if cancellation == 2 {
+                await eventually { loader.activeImageLoadCount == 0 }
+                expect(loader.activeImageLoadCount == 0, "全部调用方取消后不等数据库或解码结束才移除加载")
+            }
+            blocker.release()
+            await hold.value
+            let firstResult = await first.value
+            let secondResult = await second.value
+            switch cancellation {
+            case 0:
+                expect(firstResult != nil && firstResult?.image === secondResult?.image, "两个调用方得到同一个图片对象")
+            case 1:
+                expect(firstResult == nil && secondResult != nil, "取消一个调用方不影响另一个等待者")
+            default:
+                expect(
+                    firstResult == nil && secondResult == nil && loader.thumbnailCacheStatistics.bytes == 0,
+                    "全部调用方取消后不填入缓存")
+            }
+            expect(loader.activeImageLoadCount == 0, "完成后移除进行中任务，不永久持有图片")
+        }
+
+        loader.releaseIdleCaches()
+        loader.resumeLoading()
+        let blocker = DatabaseBlocker()
+        let hold = blocker.hold(library.database)
+        await blocker.waitUntilHeld()
+        var oldStarted = false
+        let old = Task {
+            oldStarted = true
+            return await loader.image(for: item)
+        }
+        while !oldStarted { await Task.yield() }
+        loader.releaseIdleCaches()
+        expect(loader.activeImageLoadCount == 0, "闲置释放移除进行中记录")
+        loader.resumeLoading()
+        var newStarted = false
+        let new = Task {
+            newStarted = true
+            return await loader.image(for: item)
+        }
+        while !newStarted { await Task.yield() }
+        expect(loader.activeImageLoadCount == 1, "同 key 重开拥有新任务")
+        blocker.release()
+        await hold.value
+        let oldResult = await old.value
+        let newResult = await new.value
+        expect(oldResult == nil && newResult != nil, "旧任务返回不能删除或污染新代任务")
+        expect(loader.activeImageLoadCount == 0 && loader.thumbnailCacheStatistics.count == 1, "新代完成后仅图片缓存持有结果")
+    }
+
+    private static func sameTabKeepsSearch() {
+        let model = SheetModel()
+        let collection = UUID()
+        model.showLibrary(.collection(collection))
+        model.query = "invoice"
+        model.isSearchFocused = true
+        model.resetForPresentation(opening: .library)
+        expect(model.query == "invoice" && model.libraryView == .collection(collection), "同标签重开保留搜索和集合")
+        expect(!model.isSearchFocused, "保留搜索但不抢输入焦点")
+        model.resetForPresentation(opening: .clipboard)
+        expect(model.query.isEmpty && model.libraryView == .all, "换标签重置搜索和库视图")
+    }
+
+    private final class DatabaseBlocker: @unchecked Sendable {
+        nonisolated private let gate = DispatchSemaphore(value: 0)
+        nonisolated private let entered = DispatchSemaphore(value: 0)
+        func hold(_ database: AppDatabase) -> Task<Void, Never> {
+            Task.detached { [self] in
+                database.writer.writeWithoutTransaction { _ in
+                    entered.signal()
+                    gate.wait()
+                }
+            }
+        }
+        func waitUntilHeld() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().async { [self] in
+                    entered.wait()
+                    continuation.resume()
+                }
+            }
+        }
+        func release() { gate.signal() }
+    }
+
+    private static func eventually(_ condition: () -> Bool) async {
+        for _ in 0..<150 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        fatalError("等待闲置/数据库结果超时")
+    }
+
+    private static func expect(_ condition: Bool, _ message: String) {
+        guard condition else { fatalError(message) }
+        checks += 1
+    }
+}

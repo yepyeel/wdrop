@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Xcode
+xcuserdata/
+*.xcuserstate
+DerivedData/
+
+# Local signing & release overrides
+Config/Local.xcconfig
+
+# Swift Package Manager & build outputs
+.build/
+.swiftpm/
+*.profraw
+output/
