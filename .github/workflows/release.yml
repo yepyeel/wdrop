@@ -168,7 +168,7 @@ jobs:
           print(body)
           print()
           print("---")
-          print(f"- **macOS 26 or later** (Apple Silicon & Intel Universal binary)")
+          print(f"- **macOS 14 or later** (Apple Silicon & Intel Universal binary)")
           print("- Signed with Developer ID and notarized by Apple")
           print()
           print("### Checksum (SHA-256)")

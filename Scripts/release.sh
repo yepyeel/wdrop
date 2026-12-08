@@ -101,6 +101,8 @@ if ! grep -q '^CodeDirectory .*flags=.*runtime' <<< "$helper_signature"; then
     print -u2 "wdrop-mcp 缺少 Hardened Runtime 签名"
     exit 1
 fi
+# 通用版：App 和 wdrop-mcp 都要含两种架构，最低系统都是 macOS 14
+Scripts/check-minimum-system.sh "$app" arm64 x86_64
 
 print "制作 DMG…"
 Scripts/make-dmg.sh "$app" "$dmg"

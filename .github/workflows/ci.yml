@@ -40,7 +40,8 @@ concurrency:
 
 jobs:
   build-and-test:
-    # wdrop targets macOS 26+ (Swift 6.2)
+    # wdrop runs on macOS 14+, but building needs Xcode 26+ (Swift 6.2), so CI uses the macOS 26 runner.
+    # macOS 26-only APIs without an availability check fail to compile against the macOS 14 deployment target.
     runs-on: macos-26
     steps:
       - name: Checkout
@@ -59,3 +60,6 @@ jobs:
             -derivedDataPath .build/xcode \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
             build
+
+      - name: Check minimum system version
+        run: zsh Scripts/check-minimum-system.sh .build/xcode/Build/Products/Debug/wdrop-dev.app
