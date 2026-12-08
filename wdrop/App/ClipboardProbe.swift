@@ -22,10 +22,13 @@
             let pasteboard = NSPasteboard.general
             logger.notice(
                 """
-                probe start: accessBehavior=\(Self.describe(pasteboard.accessBehavior), privacy: .public) \
+                probe start: accessBehavior=\(Self.accessBehavior(of: pasteboard), privacy: .public) \
                 changeCount=\(pasteboard.changeCount)
                 """
             )
+            if #unavailable(macOS 15.4) {
+                logger.notice("probe: detectMetadata and detectPatterns need macOS 15.4, skipped on this system")
+            }
             monitor.start()
         }
 
@@ -40,29 +43,32 @@
             logger.notice(
                 """
                 change \(changeCount): source=\(source, privacy: .public) \
-                accessBehavior=\(Self.describe(pasteboard.accessBehavior), privacy: .public)
+                accessBehavior=\(Self.accessBehavior(of: pasteboard), privacy: .public)
                 """
             )
 
             var start = ContinuousClock.now
-            let contentType = await Self.result {
-                try await PasteboardDetection.contentType(of: pasteboard)?.identifier ?? "nil"
-            }
-            logger.notice(
-                """
-                  1 detectMetadata: contentType=\(contentType, privacy: .public) \
-                elapsed=\(Self.elapsed(since: start), privacy: .public)
-                """
-            )
+            // 探测接口从 macOS 15.4 起才有，更早的系统跳过第 1、2 步（启动时已在日志里说明）。
+            if #available(macOS 15.4, *) {
+                let contentType = await Self.result {
+                    try await PasteboardDetection.contentType(of: pasteboard)?.identifier ?? "nil"
+                }
+                logger.notice(
+                    """
+                      1 detectMetadata: contentType=\(contentType, privacy: .public) \
+                    elapsed=\(Self.elapsed(since: start), privacy: .public)
+                    """
+                )
 
-            start = .now
-            let isURL = await Self.result { String(try await PasteboardDetection.isProbableWebURL(pasteboard)) }
-            logger.notice(
-                """
-                  2 detectPatterns: probableWebURL=\(isURL, privacy: .public) \
-                elapsed=\(Self.elapsed(since: start), privacy: .public)
-                """
-            )
+                start = .now
+                let isURL = await Self.result { String(try await PasteboardDetection.isProbableWebURL(pasteboard)) }
+                logger.notice(
+                    """
+                      2 detectPatterns: probableWebURL=\(isURL, privacy: .public) \
+                    elapsed=\(Self.elapsed(since: start), privacy: .public)
+                    """
+                )
+            }
 
             start = .now
             let types = pasteboard.types?.map(\.rawValue) ?? []
@@ -79,7 +85,7 @@
                 """
                   4 readString: length=\(string.map { String($0.count) } ?? "nil", privacy: .public) \
                 elapsed=\(Self.elapsed(since: start), privacy: .public) \
-                accessBehaviorAfter=\(Self.describe(pasteboard.accessBehavior), privacy: .public)
+                accessBehaviorAfter=\(Self.accessBehavior(of: pasteboard), privacy: .public)
                 """
             )
         }
@@ -97,6 +103,13 @@
             (ContinuousClock.now - start).formatted(.units(allowed: [.milliseconds], fractionalPart: .show(length: 1)))
         }
 
+        /// 剪贴板访问设置从 macOS 15.4 起才有，更早的系统记为 unavailable。
+        private static func accessBehavior(of pasteboard: NSPasteboard) -> String {
+            guard #available(macOS 15.4, *) else { return "unavailable" }
+            return describe(pasteboard.accessBehavior)
+        }
+
+        @available(macOS 15.4, *)
         private static func describe(_ behavior: NSPasteboard.AccessBehavior) -> String {
             switch behavior {
             case .default: "default"

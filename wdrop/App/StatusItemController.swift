@@ -16,7 +16,6 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
     private let agentAccess: AgentAccessController
     private let onOpenManager: () -> Void
     private let onInstallUpdate: () -> Void
-    @ObservationIgnored private var observation: Task<Void, Never>?
     @ObservationIgnored private var visibilityObservation: NSKeyValueObservation?
 
     /// SH-10：由 AppKit 保存可见状态，沿用此图标原有的自动存储名称。
@@ -74,11 +73,19 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
         }
 
         // CB-12：暂停期间菜单栏图标变灰，到时间自动恢复时也跟着变回来
-        observation = Task { [weak self, recorder] in
-            for await isPaused in Observations({ recorder.isPaused || recorder.hasPendingSaveFailure }) {
-                self?.statusItem.button?.appearsDisabled = isPaused
-            }
+        trackPausedState()
+    }
+
+    /// 应用当前的暂停状态，并在状态变化后再次应用。`Observations` 要 macOS 26，
+    /// 这里用 macOS 14 起可用的 `withObservationTracking`，所有系统共用。
+    private func trackPausedState() {
+        let isPaused = withObservationTracking {
+            recorder.isPaused || recorder.hasPendingSaveFailure
+        } onChange: { [weak self] in
+            // 在属性改变之前调用；回到主线程时新值已经写入，再读一次并重新登记。
+            Task { @MainActor in self?.trackPausedState() }
         }
+        statusItem.button?.appearsDisabled = isPaused
     }
 
     #if DEBUG || BETA
@@ -92,10 +99,6 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
             }
         }
     #endif
-
-    deinit {
-        observation?.cancel()
-    }
 
     // 每次打开时重建菜单，暂停状态总是最新的
     func menuNeedsUpdate(_ menu: NSMenu) {

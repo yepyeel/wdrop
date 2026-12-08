@@ -89,8 +89,11 @@ public final class ClipboardRecorder {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
-        // CB-14：系统将来开启剪贴板访问提示后，用户拒绝时不再读取
-        isAccessDenied = pasteboard.accessBehavior == .alwaysDeny
+        // CB-14：系统将来开启剪贴板访问提示后，用户拒绝时不再读取。
+        // macOS 15.4 之前没有剪贴板访问控制，视为允许。
+        if #available(macOS 15.4, *) {
+            isAccessDenied = pasteboard.accessBehavior == .alwaysDeny
+        }
         observeSystemState()
         updateMonitor()
         // 启动时清理一次超出保留策略的旧条目，之后定期清理
