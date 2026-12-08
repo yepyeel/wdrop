@@ -9,12 +9,15 @@
 </p>
 
 <p align="center">
-  English · <a href="README.zh-CN.md">简体中文</a>
+  English · <a href="README.zh-CN.md">简体中文</a> · <a href="https://wdrop.yepyeel.com">Website</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/yepyeel/wdrop/releases/latest">
     <img src="https://img.shields.io/github/v/release/yepyeel/wdrop?label=Download&color=blue" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/yepyeel/wdrop/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/yepyeel/wdrop/ci.yml?branch=main&label=CI" alt="CI Status" />
   </a>
   <img src="https://img.shields.io/badge/macOS-26%2B-black?logo=apple" alt="macOS 26+" />
   <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2" />
