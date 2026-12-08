@@ -50,6 +50,9 @@ jobs:
       - name: Check build isolation settings
         run: bash Scripts/test-build-isolation.sh
 
+      - name: Test the minimum system check
+        run: zsh Scripts/test-check-minimum-system.sh
+
       - name: Run wdropkit unit tests
         run: swift test --package-path Packages/wdropkit
 
