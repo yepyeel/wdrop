@@ -107,7 +107,6 @@ enum TextEntryTests {
             expect(panel.isVisible, "只有空白字符时不能保存")
             editor.string = ""
             editor.didChangeText()
-            await settle()
             await press(53, "\u{1B}", in: panel)
         }
         expect(result == nil, "放弃时返回 nil")
@@ -124,7 +123,6 @@ enum TextEntryTests {
         let saved = await run(controller, text: "原来的文字") { panel in
             let editor = await textView(in: panel)
             editor.insertText("新的", replacementRange: NSRange(location: 0, length: 0))
-            await settle()
             await press(53, "\u{1B}", in: panel)
             expect(panel.isVisible, "有改动时 Esc 不能丢掉内容")
             await press(36, "\r", modifiers: .command, in: panel)
@@ -139,11 +137,11 @@ enum TextEntryTests {
         let controller = TextEntryController()
         let result = await run(controller, text: "写到一半") { panel in
             other.makeKeyAndOrderFront(nil)
-            await settle()
-            expect(!panel.isKeyWindow, "另一个窗口应该成为 key window")
+            let switched = await waitUntil { other.isKeyWindow && !panel.isKeyWindow }
+            expect(switched, "另一个窗口应该成为 key window")
             expect(panel.isVisible, "失去 key 状态时卡片不能关闭")
             panel.makeKeyAndOrderFront(nil)
-            await settle()
+            _ = await readyCard("回到卡片")
             await press(36, "\r", modifiers: .command, in: panel)
         }
         other.orderOut(nil)
@@ -195,14 +193,9 @@ enum TextEntryTests {
         var card = newer
         card.searchText = String(originalText.prefix(ItemRow.textLength))
         actions.perform(.edit(card))
-        await settle()
-        guard let panel = NSApp.windows.compactMap({ $0 as? FloatingPanel }).first(where: \.isKeyWindow) else {
-            fail("编辑卡片没有打开")
-        }
-        let editor = await textView(in: panel)
+        let (panel, editor) = await readyCard("编辑卡片")
         expect(editor.string == originalText, "打开截短的卡片编辑时仍显示完整原文")
         editor.insertText("改过的", replacementRange: NSRange(location: 0, length: editor.string.count))
-        await settle()
         await press(36, "\r", modifiers: .command, in: panel)
         await eventually { host.action != nil }
         var edited = try database.item(id: newer.id)
@@ -251,11 +244,8 @@ enum TextEntryTests {
             library: library, confirmation: ConfirmationController(), progressToast: ProgressToastController())
         actions.host = host
         actions.perform(.edit(item))
-        await settle()
-        let panel = editingPanel()
-        let editor = await textView(in: panel)
+        let (panel, editor) = await readyCard("编辑卡片")
         editor.insertText("不能丢掉的草稿", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        await settle()
 
         if permanently {
             try database.trimClipboardHistory(olderThan: nil, keepingAtMost: 0)
@@ -271,7 +261,6 @@ enum TextEntryTests {
         await press(53, "\u{1B}", in: panel)
         expect(panel.isVisible, "失败后的草稿仍受 Esc 保护")
         editor.insertText("，继续写", replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
-        await settle()
         if permanently {
             try database.insert(original, representations: formats)
         } else {
@@ -296,11 +285,8 @@ enum TextEntryTests {
             library: library, confirmation: ConfirmationController(), progressToast: ProgressToastController())
         actions.host = host
         actions.perform(.edit(item))
-        await settle()
-        let panel = editingPanel()
-        let editor = await textView(in: panel)
+        let (panel, editor) = await readyCard("编辑卡片")
         editor.insertText("待重试的文字", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        await settle()
         try await database.writer.write { db in
             try db.execute(
                 sql: """
@@ -335,48 +321,37 @@ enum TextEntryTests {
         first.host = firstHost
         second.host = secondHost
         first.perform(.edit(item))
-        await settle()
-        let panel = editingPanel()
-        let editor = await textView(in: panel)
+        let (panel, editor) = await readyCard("编辑卡片")
         editor.insertText("第一份修改", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        await settle()
         second.perform(.edit(item))
-        await settle()
-        expect(editingPanel() === panel, "另一个入口只能把现有卡片拿到前面")
+        // 第二个入口不应有任何可见的变化，只能观察一段时间
+        await observe()
+        let afterSecond = await readyCard("第二个入口之后").panel
+        expect(afterSecond === panel, "另一个入口只能把现有卡片拿到前面")
         expect(editor.string == "第一份修改", "另一个入口不能替换草稿")
         expect(firstHost.textEntries == 1 && firstHost.confirmations == 0, "编辑卡片不进入挡住 Sheet 收起的确认流程（D-89）")
         expect(secondHost.textEntries == 0, "第二个入口不进入会抢回焦点的编辑流程")
         let newItem = await second.newText(in: nil)
-        expect(newItem == nil && editingPanel() === panel, "新建文本也不能打开第二张卡片")
+        expect(newItem == nil, "新建文本也不能打开第二张卡片")
+        let afterNewText = await readyCard("新建文本之后").panel
+        expect(afterNewText === panel, "新建文本之后仍是原来的卡片")
         await press(36, "\r", modifiers: .command, in: panel)
         try expect(database.item(id: item.id)?.searchText == "第一份修改", "只保存现有草稿")
         expect(first.undoAction != nil && second.undoAction == nil, "只有实际保存的一方拥有撤销操作")
 
         // 会话结束后，另一个入口必须重新读取最新内容，撤销只回退这一次修改。
         second.perform(.edit(item))
-        await settle()
-        let nextPanel = editingPanel()
-        let nextEditor = await textView(in: nextPanel)
+        let (nextPanel, nextEditor) = await readyCard("再次编辑")
         expect(nextEditor.string == "第一份修改", "第二次编辑使用最新正文")
         nextEditor.insertText("第二份修改", replacementRange: NSRange(location: 0, length: nextEditor.string.utf16.count))
-        await settle()
         await press(36, "\r", modifiers: .command, in: nextPanel)
         try expect(database.item(id: item.id)?.searchText == "第二份修改", "结束上一会话后可继续编辑")
         second.undoAction?()
         try expect(database.item(id: item.id)?.searchText == "第一份修改", "撤销保留先前入口已保存的修改")
     }
 
-    private static func editingPanel() -> FloatingPanel {
-        guard let panel = NSApp.windows.compactMap({ $0 as? FloatingPanel }).first(where: \.isKeyWindow) else {
-            fail("编辑卡片没有成为 key window")
-        }
-        return panel
-    }
-
     private static func eventually(_ condition: () -> Bool) async {
-        for _ in 0..<100 where !condition() {
-            try? await Task.sleep(for: .milliseconds(30))
-        }
+        _ = await waitUntil(condition)
     }
 
     // MARK: - 编辑按键
@@ -418,42 +393,91 @@ enum TextEntryTests {
     ) async -> TextEntryController.Result? {
         let content = TextEntryController.Content(title: "Edit", confirmTitle: "Save", name: name, text: text)
         async let result = controller.ask(content, on: NSScreen.main)
-        await settle()
-        guard let panel = NSApp.windows.compactMap({ $0 as? FloatingPanel }).first(where: \.isKeyWindow) else {
-            fail("卡片没有成为 key window")
-        }
+        let (panel, _) = await readyCard("卡片")
         await body(panel)
         return await result
     }
 
-    private static func settle() async {
-        try? await Task.sleep(for: .milliseconds(120))
+    /// 等到条件成立，最多 `timeout`。返回条件最后是否成立。
+    @discardableResult
+    private static func waitUntil(
+        timeout: Duration = .seconds(3), _ condition: () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return true
     }
 
-    private static func textView(in panel: NSPanel) async -> NSTextView {
-        await settle()
-        func find(in view: NSView) -> NSTextView? {
-            (view as? NSTextView) ?? view.subviews.lazy.compactMap(find(in:)).first
+    /// 否定的检查（某个操作不应带来变化）没有可以等待的信号，只能观察一段时间。
+    private static func observe() async {
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    /// 等卡片就绪：卡片是可见的 key window，正文的文本框是第一响应者（`FocusingTextView` 异步获得焦点）。
+    /// 就绪之前发出的按键会送到别处，这里不按固定时间等待。
+    private static func readyCard(_ label: String) async -> (panel: FloatingPanel, editor: NSTextView) {
+        var ready: (FloatingPanel, NSTextView)?
+        let start = ContinuousClock.now
+        let isReady = await waitUntil(timeout: .seconds(10)) {
+            guard
+                let panel = NSApp.windows.compactMap({ $0 as? FloatingPanel }).first(where: {
+                    $0.isKeyWindow && $0.isVisible
+                }),
+                let editor = panel.firstResponder as? NSTextView, !editor.isFieldEditor
+            else { return false }
+            ready = (panel, editor)
+            return true
         }
-        guard let view = panel.contentView, let editor = find(in: view) else { fail("找不到文本框") }
+        let elapsed = ContinuousClock.now - start
+        if elapsed > .seconds(1) {
+            // 正常不到 0.1 秒。慢的时候记下来，区分启动慢和拿不到焦点
+            print("SLOW: \(label)用了 \(elapsed.formatted(.units(allowed: [.milliseconds])))才就绪")
+        }
+        guard isReady, let ready else {
+            let key = NSApp.keyWindow.map { String(describing: type(of: $0)) } ?? "nil"
+            let responder = NSApp.keyWindow?.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
+            fail("\(label)没有就绪：key window=\(key)，第一响应者=\(responder)")
+        }
+        return ready
+    }
+
+    /// 卡片里正文的文本框，等它成为第一响应者。
+    private static func textView(in panel: NSPanel) async -> NSTextView {
+        let (ready, editor) = await readyCard("文本框")
+        expect(ready === panel, "文本框应该在当前卡片里")
         return editor
     }
 
     /// 向卡片发送一次真实的按键，由 AppKit 走完本地监听和响应链。
+    /// 等到松开事件开始分发：按下已经处理完（本地监听和文本框都是同步处理的）。
     private static func press(
         _ keyCode: UInt16, _ characters: String, modifiers: NSEvent.ModifierFlags = [], in panel: NSPanel
     ) async {
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        let delivered = Flag()
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
+            // 监听在发出按键之前才装上，这个键的松开就是这一次的
+            if event.keyCode == keyCode { delivered.value = true }
+            return event
+        }
+        defer { monitor.map(NSEvent.removeMonitor) }
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             guard
                 let event = NSEvent.keyEvent(
-                    with: type, location: .zero, modifierFlags: modifiers,
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
-                    characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
-                    keyCode: keyCode)
+                    with: type, location: .zero, modifierFlags: modifiers, timestamp: timestamp,
+                    windowNumber: panel.windowNumber, context: nil, characters: characters,
+                    charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode)
             else { fail("无法创建按键") }
             NSApp.postEvent(event, atStart: false)
         }
-        await settle()
+        guard await waitUntil({ delivered.value }) else { fail("按键 \(keyCode) 在 3 秒内没有分发") }
+    }
+
+    private final class Flag {
+        var value = false
     }
 
     private static func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) rethrows {

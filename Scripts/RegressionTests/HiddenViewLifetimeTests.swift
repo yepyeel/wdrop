@@ -87,9 +87,11 @@ enum HiddenViewLifetimeTests {
         NSApp.windows.compactMap { $0 as? FloatingPanel }.first(where: \.isKeyWindow)
     }
 
+    /// 正文的文本框。跳过窗口共用的字段编辑器：名称输入框获得焦点时它也在视图树里，归窗口所有，不会释放。
     private static func textView(in view: NSView?) -> NSTextView? {
         guard let view else { return nil }
-        return (view as? NSTextView) ?? view.subviews.lazy.compactMap { textView(in: $0) }.first
+        if let editor = view as? NSTextView, !editor.isFieldEditor { return editor }
+        return view.subviews.lazy.compactMap { textView(in: $0) }.first
     }
 
     private static func press(
