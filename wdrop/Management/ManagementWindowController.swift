@@ -126,21 +126,29 @@ final class ManagementWindowController: NSWindowController, NSWindowDelegate, It
 
 /// D-61：在 SwiftUI 更新工具栏的同一轮更新里应用标题栏底色。
 /// 设置页使用透明标题栏，鼠标移到顶部时不会浮出空白底栏。
+/// D-107：macOS 14、15 上设置页同时隐藏工具栏里的窗口标题（macOS 26 由 `.toolbar(removing: .title)` 处理）。
 struct ManagementTitlebarAppearance: NSViewRepresentable {
     let isTransparent: Bool
+    /// nil 时不改窗口标题的显示（macOS 26 起由 SwiftUI 处理）。
+    var hidesTitle: Bool?
 
     func makeNSView(context: Context) -> TitlebarView {
         let view = TitlebarView(frame: .zero)
         view.isTransparent = isTransparent
+        view.hidesTitle = hidesTitle
         return view
     }
 
     func updateNSView(_ view: TitlebarView, context: Context) {
         view.isTransparent = isTransparent
+        view.hidesTitle = hidesTitle
     }
 
     final class TitlebarView: NSView {
         var isTransparent = false {
+            didSet { updateTitlebar() }
+        }
+        var hidesTitle: Bool? {
             didSet { updateTitlebar() }
         }
 
@@ -150,8 +158,15 @@ struct ManagementTitlebarAppearance: NSViewRepresentable {
         }
 
         private func updateTitlebar() {
-            guard let window, window.titlebarAppearsTransparent != isTransparent else { return }
-            window.titlebarAppearsTransparent = isTransparent
+            guard let window else { return }
+            if window.titlebarAppearsTransparent != isTransparent {
+                window.titlebarAppearsTransparent = isTransparent
+            }
+            guard let hidesTitle else { return }
+            let visibility: NSWindow.TitleVisibility = hidesTitle ? .hidden : .visible
+            if window.titleVisibility != visibility {
+                window.titleVisibility = visibility
+            }
         }
     }
 }

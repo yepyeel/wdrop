@@ -41,7 +41,7 @@ final class TextEntryController: NSObject {
         // 窗口尺寸由这里按内容计算后设置，不让 SwiftUI 自动调整
         hostingController.sizingOptions = []
         panel.contentViewController = hostingController
-        // 卡片可以拖动，拖动由 TextEntryView 中的 WindowDragGesture 处理（原因见 ConfirmationController）
+        // 卡片可以拖动，拖动由 TextEntryView 中的 windowDraggable 处理（原因见 ConfirmationController）
         panel.isMovable = true
     }
 
@@ -242,9 +242,7 @@ struct TextEntryView: View {
         .padding(20)
         .frame(width: 480)
         // 按住卡片的空白处拖动窗口；按钮和输入框仍然响应点击
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .gesture(WindowDragGesture())
-        .allowsWindowActivationEvents(true)
+        .windowDraggable(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .floatingCard(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(FloatingCard.shadowMargin)
     }

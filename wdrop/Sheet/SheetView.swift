@@ -126,7 +126,7 @@ struct SheetView: View {
         // 点击、悬停、滚动和拖拽都会穿透到后面的 App 和 Dock。铺一层看不出来的底色，整个 Sheet 都接收鼠标事件；
         // 留给阴影的边距在这层底色之外
         .background(Self.hitTestFill, in: Self.shape)
-        .glassEffect(.regular, in: Self.shape)
+        .glassSurface(in: Self.shape)
         .padding(.horizontal, Self.sideInset)
         .padding(.top, Self.topShadowMargin)
     }

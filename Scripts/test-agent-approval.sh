@@ -18,7 +18,7 @@ xcrun swiftc -swift-version 6 -default-isolation MainActor -parse-as-library -pr
     -module-cache-path "$test_dir/module-cache" -I "$products" -Xcc "-fmodule-map-file=$module_map" \
     "$repo_root/wdrop/App/AgentAccessController.swift" "$shared/CategoryName.swift" \
     "$shared/AgentApprovalController.swift" "$shared/AgentApprovalCard.swift" \
-    "$shared/FloatingPanel.swift" "$shared/FloatingCard.swift" \
+    "$shared/FloatingPanel.swift" "$shared/FloatingCard.swift" "$shared/LegacyUI.swift" \
     "$shared/Color+Appearance.swift" "$shared/NSScreen+Mouse.swift" \
     "$shared/ToastController.swift" "$shared/ToastView.swift" \
     "$repo_root/Scripts/RegressionTests/AgentApprovalTests.swift" \

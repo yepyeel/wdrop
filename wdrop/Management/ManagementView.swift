@@ -32,9 +32,11 @@ struct ManagementView: View {
         }
         .navigationTitle(title)
         .background {
-            ManagementTitlebarAppearance(isTransparent: model.area == .settings)
-                .frame(width: 0, height: 0)
-                .accessibilityHidden(true)
+            ManagementTitlebarAppearance(
+                isTransparent: model.area == .settings, hidesTitle: KeepsToolbar.hidesWindowTitle(model.area)
+            )
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
         }
         // 窗口打开时才观察数据库
         .task(id: model.contentGeneration) {
@@ -67,11 +69,31 @@ struct ManagementView: View {
 /// 设置页的名称显示在页面里（D-61），工具栏上不再重复；窗口本身的标题不变。
 private struct KeepsToolbar: ViewModifier {
     func body(content: Content) -> some View {
-        content
-            .toolbar {
-                ToolbarSpacer(.flexible)
-            }
-            .toolbar(removing: .title)
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            content
+                .toolbar {
+                    ToolbarSpacer(.flexible)
+                }
+                .toolbar(removing: .title)
+        } else {
+            // D-107：macOS 14、15 用一个看不见的工具栏项占位；工具栏上的标题由窗口的 titleVisibility 控制，
+            // 见 hidesWindowTitle。
+            content
+                .toolbar {
+                    ToolbarItem(placement: .automatic) {
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
+    }
+
+    /// macOS 14、15 没有 `.toolbar(removing: .title)`：设置各页隐藏窗口标题，内容管理各页仍显示当前位置的名称。
+    /// macOS 26 起为 nil，窗口标题交给 SwiftUI，不去改它。
+    static func hidesWindowTitle(_ area: ManagementModel.Area) -> Bool? {
+        if #available(macOS 26, *), !LegacyUI.isForced { return nil }
+        return area == .settings
     }
 }
 

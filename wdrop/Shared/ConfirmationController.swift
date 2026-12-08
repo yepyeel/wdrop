@@ -52,7 +52,7 @@ final class ConfirmationController: NSObject, NSWindowDelegate {
         hostingController.sizingOptions = []
         panel.contentViewController = hostingController
         panel.delegate = self
-        // 卡片可以拖动，避免挡住用户要看的内容。拖动由 ConfirmationView 中的 WindowDragGesture 处理；
+        // 卡片可以拖动，避免挡住用户要看的内容。拖动由 ConfirmationView 中的 windowDraggable 处理；
         // 不用 isMovableByWindowBackground：SwiftUI 按钮没有自己的 AppKit 视图，点击按钮也会被当成拖动窗口
         panel.isMovable = true
     }

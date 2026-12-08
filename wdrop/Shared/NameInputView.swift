@@ -57,9 +57,7 @@ struct NameInputView: View {
         .padding(20)
         .frame(width: 340)
         // 按住卡片的空白处拖动窗口；按钮和输入框仍然响应点击
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .gesture(WindowDragGesture())
-        .allowsWindowActivationEvents(true)
+        .windowDraggable(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .floatingCard(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(FloatingCard.shadowMargin)
         // 文本框获得焦点时会全选已有的名称，直接打字就能替换

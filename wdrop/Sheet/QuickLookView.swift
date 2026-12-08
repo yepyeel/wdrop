@@ -19,7 +19,7 @@ struct QuickLookView: View {
     let onOpen: (Item) -> Void
 
     var body: some View {
-        ZStack {
+        let content = ZStack {
             if state.isPresented, let item = state.item {
                 QuickLookContent(item: item, previews: previews)
                     // SH-12：切换条目重置缩放、滚动和异步加载状态。
@@ -34,24 +34,45 @@ struct QuickLookView: View {
             minHeight: Self.minimumSize.height, maxHeight: .infinity
         )
         .background(Color(nsColor: .windowBackgroundColor))
-        .toolbar {
-            if state.isPresented, let item = state.item {
-                ToolbarItem(placement: .principal) {
-                    QuickLookHeading(item: item, previews: previews, state: state)
-                }
-                .sharedBackgroundVisibility(.hidden)
-                if item.isFile || item.kind == .link {
-                    ToolbarItem(placement: .primaryAction) {
-                        QuickLookOpenButton { onOpen(item) }
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            content
+                .toolbar {
+                    if state.isPresented, let item = state.item {
+                        ToolbarItem(placement: .principal) {
+                            QuickLookHeading(item: item, previews: previews, state: state)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                        if item.isFile || item.kind == .link {
+                            ToolbarItem(placement: .primaryAction) {
+                                QuickLookOpenButton { onOpen(item) }
+                            }
+                            .sharedBackgroundVisibility(.hidden)
+                        }
                     }
-                    .sharedBackgroundVisibility(.hidden)
                 }
-            }
+                .toolbar(removing: .title)
+                .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(Text("View Item"))
+        } else {
+            // D-107：macOS 14、15 没有工具栏项的共享背景；窗口标题已由 QuickLookController 隐藏。
+            content
+                .toolbar {
+                    if state.isPresented, let item = state.item {
+                        ToolbarItem(placement: .principal) {
+                            QuickLookHeading(item: item, previews: previews, state: state)
+                        }
+                        if item.isFile || item.kind == .link {
+                            ToolbarItem(placement: .primaryAction) {
+                                QuickLookOpenButton { onOpen(item) }
+                            }
+                        }
+                    }
+                }
+                .toolbarBackground(.hidden, for: .windowToolbar)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(Text("View Item"))
         }
-        .toolbar(removing: .title)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("View Item"))
     }
 }
 
@@ -85,8 +106,7 @@ private struct QuickLookHeading: View {
                 .opacity(state.isTitlebarHovered ? 0 : 1)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state.isTitlebarHovered)
         }
-        .gesture(WindowDragGesture())
-        .allowsWindowActivationEvents(true)
+        .windowDraggable()
     }
 
     private var title: String {
@@ -122,7 +142,7 @@ private struct QuickLookOpenButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        let button = Button(action: action) {
             Text("Open with Default App")
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
@@ -130,10 +150,19 @@ private struct QuickLookOpenButton: View {
                 .padding(.vertical, 10)
                 .contentShape(.capsule)
         }
-        .buttonStyle(.borderless)
-        .foregroundStyle(.primary)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .fixedSize()
+        if #available(macOS 26, *), !LegacyUI.isForced {
+            button
+                .buttonStyle(.borderless)
+                .foregroundStyle(.primary)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .fixedSize()
+        } else {
+            // D-107：材质胶囊，悬停和按下时叠一层高亮。
+            button
+                .buttonStyle(LegacyGlassButtonStyle())
+                .foregroundStyle(.primary)
+                .fixedSize()
+        }
     }
 }
 
