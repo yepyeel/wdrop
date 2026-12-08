@@ -133,57 +133,76 @@ struct LegacyGlassButtonStyle: ButtonStyle {
 // MARK: - 拖动窗口
 
 extension View {
-    /// 按住空白处拖动窗口，按钮和输入框仍然响应点击；wdrop 不在前台时第一次按下就能拖动。
+    /// 按住卡片的空白处拖动窗口，按钮和输入框仍然响应点击；wdrop 不在前台时第一次按下就能拖动。
     ///
     /// macOS 26 起用 `WindowDragGesture`，由 `shape` 决定空白处的范围。更早的系统在内容后面放一个 AppKit 视图，
-    /// 按下时交给 `performDrag(with:)`。不用 `isMovableByWindowBackground`：SwiftUI 按钮没有自己的 AppKit 视图，
-    /// 点按钮也会被当成拖动窗口。
+    /// 只在 `shape` 之内接收按下，交给 `performDrag(with:)`；圆角外不会拖动窗口。
+    /// 不用 `isMovableByWindowBackground`：SwiftUI 按钮没有自己的 AppKit 视图，点按钮也会被当成拖动窗口。
     func windowDraggable<S: Shape>(in shape: S) -> some View {
-        modifier(WindowDraggable(shape: shape))
+        modifier(WindowDraggable(shape: shape, coversContent: false))
     }
 
-    /// 同上，用于只有文字和图标、没有可点击控件的区域（如查看窗口的标题胶囊）：整块都可以拖动。
-    func windowDraggable() -> some View {
-        modifier(WindowDraggable<Rectangle>(shape: nil))
+    /// 用于只有文字和图标、没有可点击控件的区域（如查看窗口的标题胶囊）：`shape` 之内整块都可以拖动。
+    /// macOS 26 起沿用不设 `contentShape` 的 `WindowDragGesture`。
+    func windowDraggable<S: Shape>(over shape: S) -> some View {
+        modifier(WindowDraggable(shape: shape, coversContent: true))
     }
 }
 
 private struct WindowDraggable<S: Shape>: ViewModifier {
-    let shape: S?
+    let shape: S
+    let coversContent: Bool
 
     func body(content: Content) -> some View {
         if #available(macOS 26, *), !LegacyUI.isForced {
-            if let shape {
+            if coversContent {
                 content
-                    .contentShape(shape)
                     .gesture(WindowDragGesture())
                     .allowsWindowActivationEvents(true)
             } else {
                 content
+                    .contentShape(shape)
                     .gesture(WindowDragGesture())
                     .allowsWindowActivationEvents(true)
             }
-        } else if shape != nil {
-            // 放在内容后面，只接收没有控件的空白处
-            content.background { WindowDragArea() }
+        } else if coversContent {
+            content.overlay { WindowDragArea(shape: shape) }
         } else {
-            content.overlay { WindowDragArea() }
+            // 放在内容后面，只接收没有控件的空白处
+            content.background { WindowDragArea(shape: shape) }
         }
     }
 }
 
-private struct WindowDragArea: NSViewRepresentable {
+private struct WindowDragArea<S: Shape>: NSViewRepresentable {
+    let shape: S
+
     func makeNSView(context: Context) -> WindowDragView {
         let view = WindowDragView()
         view.setAccessibilityElement(false)
         return view
     }
 
-    func updateNSView(_ view: WindowDragView, context: Context) {}
+    func updateNSView(_ view: WindowDragView, context: Context) {
+        view.outline = { [shape] rect in shape.path(in: rect).cgPath }
+    }
 }
 
-private final class WindowDragView: NSView {
+/// 旧系统的拖动区域。只在形状之内接收鼠标：圆角外的点交给后面的视图，不触发拖动。
+final class WindowDragView: NSView {
+    var outline: ((CGRect) -> CGPath)?
+
+    /// SwiftUI 的路径以左上角为原点
+    override var isFlipped: Bool { true }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        guard let outline else { return self }
+        return outline(bounds).contains(local) ? self : nil
+    }
 
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)

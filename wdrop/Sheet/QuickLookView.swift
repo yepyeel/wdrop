@@ -106,7 +106,7 @@ private struct QuickLookHeading: View {
                 .opacity(state.isTitlebarHovered ? 0 : 1)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state.isTitlebarHovered)
         }
-        .windowDraggable()
+        .windowDraggable(over: Capsule())
     }
 
     private var title: String {
