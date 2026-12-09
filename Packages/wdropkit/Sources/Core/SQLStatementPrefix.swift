@@ -163,57 +163,71 @@ struct SQLStatementPrefix {
     }
 
     private static func tokenize(_ text: some StringProtocol) -> (tokens: [Token], firstWordSeparated: Bool) {
-        let characters = Array(text)
-        var position = 0
+        let end = text.endIndex
+        var position = text.startIndex
         var result: [Token] = []
         var firstWordSeparated = false
-        while position < characters.count {
-            let current = characters[position]
+
+        while position < end {
+            let current = text[position]
+            let nextIndex = text.index(after: position)
             if current.isWhitespace {
-                position += 1
-            } else if current == "-", position + 1 < characters.count, characters[position + 1] == "-" {
-                while position < characters.count, !characters[position].isNewline { position += 1 }
-            } else if current == "/", position + 1 < characters.count, characters[position + 1] == "*" {
-                position += 2
-                while position + 1 < characters.count,
-                    !(characters[position] == "*" && characters[position + 1] == "/")
-                {
-                    position += 1
+                position = nextIndex
+            } else if current == "-", nextIndex < end, text[nextIndex] == "-" {
+                position = text.index(after: nextIndex)
+                while position < end, !text[position].isNewline {
+                    position = text.index(after: position)
                 }
-                position = min(position + 2, characters.count)
-            } else if ["'", "\"", "`", "["].contains(current) {
+            } else if current == "/", nextIndex < end, text[nextIndex] == "*" {
+                position = text.index(after: nextIndex)
+                while position < end {
+                    let after = text.index(after: position)
+                    if text[position] == "*", after < end, text[after] == "/" {
+                        position = text.index(after: after)
+                        break
+                    }
+                    position = after
+                }
+            } else if current == "'" || current == "\"" || current == "`" || current == "[" {
                 let closing: Character = current == "[" ? "]" : current
-                position += 1
+                position = nextIndex
                 var closed = false
-                while position < characters.count {
-                    if characters[position] == closing {
-                        position += 1
-                        if position < characters.count, characters[position] == closing {
-                            position += 1
+                while position < end {
+                    if text[position] == closing {
+                        position = text.index(after: position)
+                        if position < end, text[position] == closing {
+                            position = text.index(after: position)
                             continue
                         }
                         closed = true
                         break
                     }
-                    position += 1
+                    position = text.index(after: position)
                 }
                 result.append(closed ? (current == "'" ? .literal : .identifier) : .symbol(current))
             } else if isWordCharacter(current) {
                 let start = position
-                while position < characters.count, isWordCharacter(characters[position]) { position += 1 }
+                position = nextIndex
+                while position < end, isWordCharacter(text[position]) {
+                    position = text.index(after: position)
+                }
                 if result.isEmpty {
-                    firstWordSeparated = position == characters.count || characters[position].isWhitespace
-                    if position + 1 < characters.count {
+                    if position == end {
+                        firstWordSeparated = true
+                    } else {
+                        let boundary = text[position]
+                        let afterBoundary = text.index(after: position)
                         firstWordSeparated =
-                            firstWordSeparated
-                            || (characters[position] == "/" && characters[position + 1] == "*")
-                            || (characters[position] == "-" && characters[position + 1] == "-")
+                            boundary.isWhitespace
+                            || (afterBoundary < end
+                                && ((boundary == "/" && text[afterBoundary] == "*")
+                                    || (boundary == "-" && text[afterBoundary] == "-")))
                     }
                 }
-                result.append(.word(String(characters[start..<position]).lowercased()))
+                result.append(.word(text[start..<position].lowercased()))
             } else {
                 result.append(.symbol(current))
-                position += 1
+                position = nextIndex
             }
             // 大多数条目不是 SQL，读到第一个词就可以结束，不必再扫描整个样本。
             if result.count == 1 {

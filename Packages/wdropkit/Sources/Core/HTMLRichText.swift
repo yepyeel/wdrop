@@ -176,92 +176,132 @@ extension HTMLRichText {
     /// tidy 会合并 `<pre>` 以外的空白，`white-space: pre-wrap` 的内容需要原样保留，是否合并由解析时按样式决定。
     /// 只有空白的片段（标签之间的排版空白）在保留空白的元素以外不改，以免 tidy 把它当成表格中的文字。
     static func prepare(_ html: String) -> String {
-        let scalars = Array(html.unicodeScalars)
-        var output = String.UnicodeScalarView()
-        output.reserveCapacity(scalars.count)
-        var index = 0
+        let scalars = html.unicodeScalars
+        let endIndex = scalars.endIndex
+        var output = ""
+        output.reserveCapacity(html.utf8.count)
+        var index = scalars.startIndex
         var preDepth = 0
         /// 进入样式中写了保留空白（`white-space: pre`、`pre-wrap` 等）的元素以后，按嵌套顺序记下还没有结束的元素；
         /// 关闭标签退到最近的同名元素，同名标签嵌套时不会提前结束外层的保留空白。
         var openElements: [(name: String, preserves: Bool)] = []
         var preservingCount = 0
 
+        @inline(__always)
         func isLetter(_ scalar: UnicodeScalar) -> Bool {
             (scalar >= "a" && scalar <= "z") || (scalar >= "A" && scalar <= "Z")
         }
+        @inline(__always)
         func isWhitespace(_ scalar: UnicodeScalar) -> Bool {
             scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" || scalar == "\u{0C}"
         }
-        func isTagStart(_ position: Int) -> Bool {
-            guard scalars[position] == "<", position + 1 < scalars.count else { return false }
-            let next = scalars[position + 1]
+        @inline(__always)
+        func isTagStart(_ position: String.UnicodeScalarView.Index) -> Bool {
+            guard scalars[position] == "<" else { return false }
+            let nextPos = scalars.index(after: position)
+            guard nextPos < endIndex else { return false }
+            let next = scalars[nextPos]
             return isLetter(next) || next == "/" || next == "!" || next == "?"
         }
-        func appendText(_ range: Range<Int>) {
-            let isWhitespaceOnly = scalars[range].allSatisfy(isWhitespace)
+        func appendText(_ range: Range<String.UnicodeScalarView.Index>) {
             let preserves = preDepth > 0 || preservingCount > 0
-            guard !isWhitespaceOnly || preserves else {
-                output.append(contentsOf: scalars[range])
+            if !preserves && scalars[range].allSatisfy(isWhitespace) {
+                output.append(contentsOf: html[range])
                 return
             }
             var position = range.lowerBound
+            var copyStart = position
+            var previousWasWhitespace = false
             while position < range.upperBound {
                 let scalar = scalars[position]
-                let isRun =
-                    (position > range.lowerBound && isWhitespace(scalars[position - 1]))
-                    || (position + 1 < range.upperBound && isWhitespace(scalars[position + 1]))
-                // 换页符不能写成 XML 的字符引用，交给 tidy 按空白处理。
-                if isWhitespace(scalar), scalar != "\u{0C}", scalar != " " || isRun || preserves {
-                    output.append(contentsOf: "&#\(scalar.value);".unicodeScalars)
-                } else {
-                    output.append(scalar)
+                let nextPos = scalars.index(after: position)
+                let currentIsWhitespace = isWhitespace(scalar)
+                if currentIsWhitespace, scalar != "\u{0C}" {
+                    let isRun = previousWasWhitespace || (nextPos < range.upperBound && isWhitespace(scalars[nextPos]))
+                    if scalar != " " || isRun || preserves {
+                        if copyStart < position {
+                            output.append(contentsOf: html[copyStart..<position])
+                        }
+                        switch scalar {
+                        case " ": output.append("&#32;")
+                        case "\t": output.append("&#9;")
+                        case "\n": output.append("&#10;")
+                        case "\r": output.append("&#13;")
+                        default: output.append("&#\(scalar.value);")
+                        }
+                        copyStart = nextPos
+                    }
                 }
-                position += 1
+                previousWasWhitespace = currentIsWhitespace
+                position = nextPos
+            }
+            if copyStart < range.upperBound {
+                output.append(contentsOf: html[copyStart..<range.upperBound])
             }
         }
 
-        while index < scalars.count {
+        while index < endIndex {
             guard isTagStart(index) else {
-                var end = index + 1
-                while end < scalars.count, !isTagStart(end) { end += 1 }
+                var end = scalars.index(after: index)
+                while end < endIndex, !isTagStart(end) { end = scalars.index(after: end) }
                 appendText(index..<end)
                 index = end
                 continue
             }
-            if index + 3 < scalars.count, scalars[index + 1] == "!", scalars[index + 2] == "-",
-                scalars[index + 3] == "-"
-            {
-                var end = index + 4
-                while end + 2 < scalars.count,
-                    !(scalars[end] == "-" && scalars[end + 1] == "-" && scalars[end + 2] == ">")
-                {
-                    end += 1
+            let p1 = scalars.index(after: index)
+            if scalars[p1] == "!" {
+                let p2 = scalars.index(after: p1)
+                if p2 < endIndex && scalars[p2] == "-" {
+                    let p3 = scalars.index(after: p2)
+                    if p3 < endIndex && scalars[p3] == "-" {
+                        var end = scalars.index(after: p3)
+                        while end < endIndex {
+                            let e1 = scalars.index(after: end)
+                            guard e1 < endIndex else {
+                                end = endIndex
+                                break
+                            }
+                            let e2 = scalars.index(after: e1)
+                            guard e2 < endIndex else {
+                                end = endIndex
+                                break
+                            }
+                            if scalars[end] == "-" && scalars[e1] == "-" && scalars[e2] == ">" {
+                                end = scalars.index(after: e2)
+                                break
+                            }
+                            end = e1
+                        }
+                        output.append(contentsOf: html[index..<end])
+                        index = end
+                        continue
+                    }
                 }
-                let next = min(scalars.count, end + 3)
-                output.append(contentsOf: scalars[index..<next])
-                index = next
-                continue
             }
-            var end = index + 1
+            var end = p1
             var quote: UnicodeScalar?
-            while end < scalars.count {
+            var prevScalar: UnicodeScalar = "<"
+            while end < endIndex {
                 let scalar = scalars[end]
                 if let activeQuote = quote {
                     if scalar == activeQuote { quote = nil }
                 } else if scalar == "\"" || scalar == "'" {
                     quote = scalar
                 } else if scalar == ">" {
-                    end += 1
+                    end = scalars.index(after: end)
                     break
                 }
-                end += 1
+                prevScalar = scalar
+                end = scalars.index(after: end)
             }
-            let isClosing = scalars[index + 1] == "/"
-            let nameStart = index + (isClosing ? 2 : 1)
+            let isClosing = scalars[p1] == "/"
+            let nameStart = isClosing ? scalars.index(after: p1) : p1
             var nameEnd = nameStart
-            while nameEnd < end, isLetter(scalars[nameEnd]) { nameEnd += 1 }
-            let name = String(String.UnicodeScalarView(scalars[nameStart..<min(nameEnd, end)])).lowercased()
-            let isSelfClosing = end >= index + 2 && scalars[end - 2] == "/"
+            while nameEnd < end, isLetter(scalars[nameEnd]) { nameEnd = scalars.index(after: nameEnd) }
+            let rawName = html[nameStart..<nameEnd]
+            let isSelfClosing = prevScalar == "/" && end > p1
+            // 仅在必要时小写化标签名，避免常见短标签反复分配。
+            let name = rawName.isEmpty ? "" : rawName.lowercased()
             if name == "pre" || name == "listing" || name == "xmp" {
                 if isClosing {
                     preDepth = max(0, preDepth - 1)
@@ -275,7 +315,7 @@ extension HTMLRichText {
                     openElements.removeSubrange(last...)
                 }
             } else if !isSelfClosing, !name.isEmpty, !voidElements.contains(name) {
-                let preserves = preservesWhitespace(inTag: String(String.UnicodeScalarView(scalars[nameEnd..<end])))
+                let preserves = Self.preservesWhitespace(inTag: html[nameEnd..<end])
                 // 保留空白的区域以外不需要记录；嵌套过深时不再记录普通元素，避免异常的 HTML 拖慢解析。
                 if preserves || (preservingCount > 0 && openElements.count < 1_000) {
                     openElements.append((name, preserves))
@@ -283,16 +323,20 @@ extension HTMLRichText {
                 }
             }
             if let renamed = renamedElements[name], nameEnd < end {
-                output.append(contentsOf: scalars[index..<nameStart])
-                output.append(contentsOf: renamed.unicodeScalars)
-                if name == "mark", !isClosing { output.append(contentsOf: " \(markAttribute)=\"\"".unicodeScalars) }
-                output.append(contentsOf: scalars[nameEnd..<end])
+                output.append(contentsOf: html[index..<nameStart])
+                output.append(renamed)
+                if name == "mark", !isClosing {
+                    output.append(" ")
+                    output.append(markAttribute)
+                    output.append("=\"\"")
+                }
+                output.append(contentsOf: html[nameEnd..<end])
             } else {
-                output.append(contentsOf: scalars[index..<end])
+                output.append(contentsOf: html[index..<end])
             }
             index = end
         }
-        return String(output)
+        return output
     }
 
     /// 没有结束标签的元素。
@@ -300,12 +344,56 @@ extension HTMLRichText {
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
     ]
 
-    /// 标签的属性中是否写了保留空白的 `white-space`。
-    private static func preservesWhitespace(inTag attributes: String) -> Bool {
-        let text = attributes.lowercased()
-        guard let property = text.range(of: "white-space") else { return false }
-        let value = text[property.upperBound...].drop { $0 == " " || $0 == ":" }
-        return value.hasPrefix("pre") || value.hasPrefix("break-spaces")
+    private static let whiteSpacePropertyBytes: [UInt8] = Array("white-space".utf8)
+    private static let preValueBytes: [UInt8] = Array("pre".utf8)
+    private static let breakSpacesValueBytes: [UInt8] = Array("break-spaces".utf8)
+
+    /// 标签的属性中是否写了保留空白的 `white-space`（零分配 ASCII 扫描）。
+    private static func preservesWhitespace(inTag attributes: Substring) -> Bool {
+        let utf8 = attributes.utf8
+        let propLen = whiteSpacePropertyBytes.count
+        guard utf8.count >= propLen + 4 else { return false }
+        var index = utf8.startIndex
+        let end = utf8.endIndex
+        while index < end {
+            let b = utf8[index]
+            if (b | 0x20) == UInt8(ascii: "w") {
+                var probe = index
+                var matched = true
+                for expected in whiteSpacePropertyBytes {
+                    guard probe < end else {
+                        matched = false
+                        break
+                    }
+                    var actual = utf8[probe]
+                    if actual >= 0x41 && actual <= 0x5A { actual &+= 0x20 }
+                    if actual != expected {
+                        matched = false
+                        break
+                    }
+                    probe = utf8.index(after: probe)
+                }
+                if matched {
+                    while probe < end, utf8[probe] == UInt8(ascii: " ") || utf8[probe] == UInt8(ascii: ":") {
+                        probe = utf8.index(after: probe)
+                    }
+                    func hasPrefix(_ target: [UInt8]) -> Bool {
+                        var cursor = probe
+                        for expected in target {
+                            guard cursor < end else { return false }
+                            var actual = utf8[cursor]
+                            if actual >= 0x41 && actual <= 0x5A { actual &+= 0x20 }
+                            if actual != expected { return false }
+                            cursor = utf8.index(after: cursor)
+                        }
+                        return true
+                    }
+                    return hasPrefix(preValueBytes) || hasPrefix(breakSpacesValueBytes)
+                }
+            }
+            index = utf8.index(after: index)
+        }
+        return false
     }
 }
 
@@ -566,11 +654,12 @@ extension HTMLRichText {
                 let columnSpan: Int
             }
             var slots: [Slot] = []
-            var occupied: [Int: Set<Int>] = [:]
+            // 每列当前被跨行单元格占用的结束行号（半开区间）；按行递增扫描，单列占用的未来行必为连续区间，O(cols) 替代 O(rowSpan * cols)。
+            var occupiedUntilRow = [Int](repeating: 0, count: HTMLRichText.maximumColumns)
             for (rowIndex, row) in rows.enumerated() {
                 var column = 0
                 for cell in HTMLRichText.cells(of: row) {
-                    while occupied[rowIndex]?.contains(column) == true { column += 1 }
+                    while column < HTMLRichText.maximumColumns && occupiedUntilRow[column] > rowIndex { column += 1 }
                     let columnSpan = HTMLRichText.integer(cell.attribute("colspan"), in: 1...1_000) ?? 1
                     let remainingRows = rows.count - rowIndex
                     let requestedRows = HTMLRichText.integer(cell.attribute("rowspan"), in: 0...65_534) ?? 1
@@ -580,8 +669,11 @@ extension HTMLRichText {
                         appendTableAsText(rows, style: style)
                         return
                     }
-                    for spannedRow in rowIndex..<(rowIndex + rowSpan) {
-                        occupied[spannedRow, default: []].formUnion(column..<(column + columnSpan))
+                    let endRow = rowIndex + rowSpan
+                    for spannedColumn in column..<(column + columnSpan) {
+                        if endRow > occupiedUntilRow[spannedColumn] {
+                            occupiedUntilRow[spannedColumn] = endRow
+                        }
                     }
                     slots.append(
                         Slot(cell: cell, row: rowIndex, column: column, rowSpan: rowSpan, columnSpan: columnSpan))
@@ -590,18 +682,25 @@ extension HTMLRichText {
             }
 
             var cells: [Table.Cell] = []
+            cells.reserveCapacity(slots.count)
+            var cachedRowIndex = -1
+            var cachedRowBackground: Color?
             for slot in slots {
                 guard !isFull else { break }
-                let row = rows[slot.row]
-                let rowBackground =
-                    HTMLRichText.declarations(row.attribute("style"))["background-color"].flatMap(Color.init(css:))
-                    ?? row.attribute("bgcolor").flatMap(Color.init(css:))
+                if slot.row != cachedRowIndex {
+                    cachedRowIndex = slot.row
+                    let row = rows[slot.row]
+                    cachedRowBackground =
+                        HTMLRichText.declarations(row.attribute("style"))["background-color"].flatMap(Color.init(css:))
+                        ?? row.attribute("bgcolor").flatMap(Color.init(css:))
+                }
                 let isHeader = slot.cell.tagName == "th"
                 let (paragraphs, background) = collect(slot.cell, style: style, isHeader: isHeader)
                 cells.append(
                     Table.Cell(
                         paragraphs: paragraphs, row: slot.row, column: slot.column, rowSpan: slot.rowSpan,
-                        columnSpan: slot.columnSpan, isHeader: isHeader, backgroundColor: background ?? rowBackground))
+                        columnSpan: slot.columnSpan, isHeader: isHeader,
+                        backgroundColor: background ?? cachedRowBackground))
             }
             guard let columnCount = cells.map({ $0.column + $0.columnSpan }).max() else { return }
             blocks.append(.table(Table(cells: cells, columnCount: columnCount)))
@@ -734,10 +833,10 @@ extension HTMLRichText {
             guard var closing = paragraph else { return }
             paragraph = nil
             // 段尾的空格和换行不显示；<pre> 只去掉末尾的换行。
-            let trimmed: Set<Character> = closing.role == .preformatted ? ["\n"] : [" ", "\n"]
+            let trimSpaces = closing.role != .preformatted
             while case .text(var text, let style) = closing.inlines.last {
                 closing.inlines.removeLast()
-                while let last = text.last, trimmed.contains(last) { text.removeLast() }
+                while let last = text.last, last == "\n" || (trimSpaces && last == " ") { text.removeLast() }
                 if !text.isEmpty {
                     closing.inlines.append(.text(text, style))
                     break
@@ -898,26 +997,38 @@ extension HTMLRichText {
         return result
     }
 
+    private static let fontSizeKeywords: [String: Double] = [
+        "xx-small": 9, "x-small": 10, "small": 13, "medium": 16, "large": 18, "x-large": 24, "xx-large": 32,
+        "xxx-large": 48,
+    ]
+
     /// CSS 字号，结果为 px。不认识的写法（如 `calc()`、`var()`）返回 nil，沿用父元素的字号。
     static func fontSize(_ value: String, parent: Double) -> Double? {
-        let keywords: [String: Double] = [
-            "xx-small": 9, "x-small": 10, "small": 13, "medium": 16, "large": 18, "x-large": 24, "xx-large": 32,
-            "xxx-large": 48,
-        ]
-        if let size = keywords[value] { return size }
+        if let size = fontSizeKeywords[value] { return size }
         if value == "smaller" { return parent / 1.2 }
         if value == "larger" { return parent * 1.2 }
-        let units: [(String, (Double) -> Double)] = [
-            ("rem", { $0 * defaultFontSize }), ("px", { $0 }), ("pt", { $0 * 4 / 3 }), ("em", { $0 * parent }),
-            ("%", { $0 / 100 * parent }),
-        ]
-        for (unit, convert) in units where value.hasSuffix(unit) {
-            guard let number = Double(value.dropLast(unit.count).trimmingCharacters(in: .whitespaces)) else {
-                return nil
-            }
-            return min(max(convert(number), 1), 300)
+        let numberText: Substring
+        let converted: (Double) -> Double
+        if value.hasSuffix("rem") {
+            numberText = value.dropLast(3)
+            converted = { $0 * defaultFontSize }
+        } else if value.hasSuffix("px") {
+            numberText = value.dropLast(2)
+            converted = { $0 }
+        } else if value.hasSuffix("pt") {
+            numberText = value.dropLast(2)
+            converted = { $0 * 4 / 3 }
+        } else if value.hasSuffix("em") {
+            numberText = value.dropLast(2)
+            converted = { $0 * parent }
+        } else if value.hasSuffix("%") {
+            numberText = value.dropLast(1)
+            converted = { $0 / 100 * parent }
+        } else {
+            return nil
         }
-        return nil
+        guard let number = Double(numberText.trimmingCharacters(in: .whitespaces)) else { return nil }
+        return min(max(converted(number), 1), 300)
     }
 
     /// `hidden` 属性、`display: none` 和 `visibility: hidden` 的元素不显示。
@@ -941,21 +1052,28 @@ extension HTMLRichText {
         return min(max(isNegative ? -magnitude : magnitude, range.lowerBound), range.upperBound)
     }
 
+    private static let fontFamilyTrimCharacters = CharacterSet(charactersIn: "\"' ").union(.whitespaces)
+    private static let monospaceFamilyKeywords = [
+        "mono", "courier", "consolas", "menlo", "monaco", "code", "inconsolata",
+    ]
+    private static let romanValues: [(Int, String)] = [
+        (1_000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ]
+
     /// 第一个字体是常见的等宽字体时按代码显示。
     static func isMonospaceFamily(_ value: String) -> Bool {
         guard
             let first = value.split(separator: ",").first?
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"' ").union(.whitespaces))
+                .trimmingCharacters(in: fontFamilyTrimCharacters)
         else { return false }
-        return ["mono", "courier", "consolas", "menlo", "monaco", "code", "inconsolata"].contains {
-            first.contains($0)
-        }
+        return monospaceFamilyKeywords.contains { first.contains($0) }
     }
 
     /// D-13：只保留浏览器会打开的链接，不保留 `javascript:`、`file:` 和相对路径。
     static func link(_ href: String) -> URL? {
         guard let url = URL(string: href.trimmingCharacters(in: .whitespacesAndNewlines)),
-            let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme)
+            let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" || scheme == "mailto"
         else { return nil }
         return url
     }
@@ -974,13 +1092,9 @@ extension HTMLRichText {
 
     fileprivate static func roman(_ number: Int) -> String {
         guard (1...3_999).contains(number) else { return "\(number)" }
-        let values = [
-            (1_000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
-            (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
-        ]
         var number = number
         var result = ""
-        for (value, symbol) in values {
+        for (value, symbol) in romanValues {
             while number >= value {
                 result += symbol
                 number -= value

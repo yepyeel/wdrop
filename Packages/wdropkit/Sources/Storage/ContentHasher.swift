@@ -1,4 +1,6 @@
+import Core
 import CryptoKit
+import Darwin
 import Foundation
 
 /// 内容指纹（ST-50）：文件内容的 SHA-256；文件夹和文件包（如 .app）按其中的每个路径和内容计算。
@@ -7,9 +9,15 @@ public enum ContentHasher {
 
     /// 返回十六进制的指纹和总字节数。读取的字节数记到 `progress` 上，取消时抛出 `CancellationError`（ST-52）。
     public static func hash(of url: URL, progress: Progress? = nil) throws -> (hash: String, byteSize: Int64) {
+        let directory = try isDirectory(url)
+        return try hash(of: url, isDirectory: directory, progress: progress)
+    }
+
+    private static func hash(
+        of url: URL, isDirectory directory: Bool, progress: Progress?
+    ) throws -> (hash: String, byteSize: Int64) {
         var hasher = SHA256()
         var byteSize: Int64 = 0
-        let directory = try isDirectory(url)
         // ST-50：版本、根类型和字段长度都参与指纹，空文件不能与空目录共享同一份内容。
         // 旧条目仍按数据库中的 blobHash 读取，不需要改动已有文件。
         field("wdrop content v2", into: &hasher)
@@ -22,7 +30,7 @@ public enum ContentHasher {
                 field(entry.kind, into: &hasher)
                 switch entry.kind {
                 case "f":
-                    let content = try hash(of: entry.url, progress: progress)
+                    let content = try hash(of: entry.url, isDirectory: false, progress: progress)
                     field(content.hash, into: &hasher)
                     byteSize += content.byteSize
                 case "l":
@@ -34,11 +42,29 @@ public enum ContentHasher {
         } else {
             byteSize = try update(&hasher, withContentsOf: url, progress: progress)
         }
-        return (hasher.finalize().map { String(format: "%02x", $0) }.joined(), byteSize)
+        return (ContentFingerprint.hex(hasher.finalize()), byteSize)
     }
 
     private static func field(_ value: String, into hasher: inout SHA256) {
-        hasher.update(data: Data("\(value.utf8.count):\(value)".utf8))
+        var length = value.utf8.count
+        var prefix = [UInt8](repeating: 0, count: 22)
+        var cursor = prefix.count - 1
+        prefix[cursor] = UInt8(ascii: ":")
+        repeat {
+            cursor -= 1
+            prefix[cursor] = UInt8(ascii: "0") + UInt8(length % 10)
+            length /= 10
+        } while length > 0
+        prefix.withUnsafeBytes { raw in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw[cursor...]))
+        }
+        let hashedDirect = value.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+            return true
+        }
+        if hashedDirect != true {
+            hasher.update(data: Data(value.utf8))
+        }
     }
 
     private static func isDirectory(_ url: URL) throws -> Bool {
@@ -72,12 +98,31 @@ public enum ContentHasher {
     private static func update(_ hasher: inout SHA256, withContentsOf url: URL, progress: Progress?) throws -> Int64 {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let fd = handle.fileDescriptor
+        var info = stat()
+        let bufferSize: Int
+        if fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 {
+            bufferSize = min(chunkSize, max(Int(info.st_size), 4_096))
+        } else {
+            bufferSize = chunkSize
+        }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 64)
+        defer { buffer.deallocate() }
         var byteSize: Int64 = 0
-        while let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty {
-            try FileCopier.checkCancellation(progress)
-            hasher.update(data: chunk)
-            byteSize += Int64(chunk.count)
-            progress?.completedUnitCount += Int64(chunk.count)
+        while true {
+            let readCount = Darwin.read(fd, buffer, bufferSize)
+            if readCount > 0 {
+                try FileCopier.checkCancellation(progress)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: readCount))
+                byteSize += Int64(readCount)
+                progress?.completedUnitCount += Int64(readCount)
+            } else if readCount == 0 {
+                break
+            } else {
+                let code = errno
+                if code == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
         }
         return byteSize
     }
