@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import os
 
 /// 获取链接的网页标题和网站图标（CB-09、D-37，设置项，默认关）：访问链接，只读取网页开头的 `<head>`，
 /// 标题写回条目，图标按域名缓存。只有用户打开这个设置后才联网（D-13）。
@@ -107,9 +108,9 @@ public struct LinkMetadataService: Sendable {
     }
 
     private func needsIcon(for host: String) -> Bool {
-        guard let icon = try? database.siteIcon(for: host) else { return true }
-        let lifetime = icon.data.isEmpty ? Self.missingIconLifetime : Self.iconLifetime
-        return icon.fetchedAt < Date.now.addingTimeInterval(-lifetime)
+        guard let freshness = try? database.siteIconFreshness(for: host) else { return true }
+        let lifetime = freshness.hasIcon ? Self.iconLifetime : Self.missingIconLifetime
+        return freshness.fetchedAt < Date.now.addingTimeInterval(-lifetime)
     }
 
     /// 按顺序试候选地址，每次访问前重查权限，第一个能解码的图片缩小后保存；都不行时记下没有可用的图标。
@@ -155,12 +156,70 @@ struct LinkRequestAccess: Sendable {
     }
 }
 
-/// URLSession 默认会自动跳转；在新请求发送之前检查，不能等拿到最终地址后才拒绝。
-private final class LinkRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    let access: LinkRequestAccess
+/// 块级流式下载代理：按 URLSession 数据块接收网页/图标，替代逐字节 async 挂起（262,144 次 → ~10 次）。
+/// 保留相同的跨站重定向拦截、状态码与 MIME 校验、256 KB 与 `</head>` 提前截断语义。
+private final class LinkDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let headEndBytes: [UInt8] = Array("</head>".utf8)
 
-    init(access: LinkRequestAccess) {
+    private struct State {
+        var continuation: CheckedContinuation<LinkLoader.Response, any Error>?
+        var data = Data()
+        var finalURL: URL
+        var charset: String?
+        var task: URLSessionDataTask?
+        var cancelled = false
+    }
+
+    private let kind: LinkLoader.Kind
+    private let access: LinkRequestAccess
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(initialURL: URL, kind: LinkLoader.Kind, access: LinkRequestAccess) {
+        self.kind = kind
         self.access = access
+        self.state = OSAllocatedUnfairLock(initialState: State(finalURL: initialURL))
+    }
+
+    func start(
+        task: URLSessionDataTask,
+        continuation: CheckedContinuation<LinkLoader.Response, any Error>
+    ) {
+        let alreadyCancelled: Bool = state.withLock { state in
+            state.task = task
+            if state.cancelled {
+                return true
+            }
+            state.continuation = continuation
+            return false
+        }
+        if alreadyCancelled {
+            task.cancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        task.delegate = self
+        task.resume()
+    }
+
+    func cancel() {
+        let (task, continuation): (URLSessionDataTask?, CheckedContinuation<LinkLoader.Response, any Error>?) =
+            state.withLock { state in
+                state.cancelled = true
+                let c = state.continuation
+                state.continuation = nil
+                return (state.task, c)
+            }
+        task?.cancel()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    private func finish(_ result: Result<LinkLoader.Response, any Error>) {
+        let continuation: CheckedContinuation<LinkLoader.Response, any Error>? = state.withLock { state in
+            let c = state.continuation
+            state.continuation = nil
+            return c
+        }
+        continuation?.resume(with: result)
     }
 
     func urlSession(
@@ -173,6 +232,111 @@ private final class LinkRedirectDelegate: NSObject, URLSessionTaskDelegate {
             completionHandler(request)
         } catch {
             completionHandler(nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(.failure(LinkLoader.Failure.unsupportedType))
+            completionHandler(.cancel)
+            return
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            finish(.failure(LinkLoader.Failure.badStatus(http.statusCode)))
+            completionHandler(.cancel)
+            return
+        }
+        let mimeType = http.mimeType?.lowercased() ?? ""
+        let accepts =
+            switch kind {
+            case .page: mimeType == "text/html" || mimeType == "application/xhtml+xml"
+            // 有的网站给 .ico 的类型不标准，交给解码时判断
+            case .image: mimeType.hasPrefix("image/") || mimeType == "application/octet-stream" || mimeType.isEmpty
+            }
+        guard accepts else {
+            finish(.failure(LinkLoader.Failure.unsupportedType))
+            completionHandler(.cancel)
+            return
+        }
+        state.withLock { state in
+            if let url = http.url { state.finalURL = url }
+            state.charset = http.textEncodingName
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let earlyResponse: LinkLoader.Response? = state.withLock { state in
+            guard state.continuation != nil else { return nil }
+            let remaining = LinkLoader.maximumSize - state.data.count
+            guard remaining > 0 else {
+                return LinkLoader.Response(data: state.data, url: state.finalURL, charset: state.charset)
+            }
+            let previousCount = state.data.count
+            if chunk.count <= remaining {
+                state.data.append(chunk)
+            } else {
+                state.data.append(chunk.prefix(remaining))
+            }
+            if kind == .page,
+                let headEnd = Self.findHeadEnd(in: state.data, startingAt: max(0, previousCount - 6))
+            {
+                if headEnd < state.data.count {
+                    state.data.removeSubrange(headEnd...)
+                }
+                return LinkLoader.Response(data: state.data, url: state.finalURL, charset: state.charset)
+            }
+            if state.data.count >= LinkLoader.maximumSize {
+                return LinkLoader.Response(data: state.data, url: state.finalURL, charset: state.charset)
+            }
+            return nil
+        }
+        if let earlyResponse {
+            dataTask.cancel()
+            finish(.success(earlyResponse))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        let response: LinkLoader.Response = state.withLock { state in
+            LinkLoader.Response(data: state.data, url: state.finalURL, charset: state.charset)
+        }
+        finish(.success(response))
+    }
+
+    /// 零分配查找不区分大小写的 `</head>`，返回其结束后的偏移位置。
+    private static func findHeadEnd(in data: Data, startingAt start: Int) -> Int? {
+        let needle = headEndBytes
+        let needleLen = needle.count
+        guard data.count >= needleLen else { return nil }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let limit = data.count - needleLen
+            guard start <= limit else { return nil }
+            var i = start
+            while i <= limit {
+                if base[i] == 0x3C && base[i + 1] == 0x2F {  // "</"
+                    var matched = true
+                    for offset in 2..<needleLen {
+                        var b = base[i + offset]
+                        if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
+                        if b != needle[offset] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched { return i + needleLen }
+                }
+                i += 1
+            }
+            return nil
         }
     }
 }
@@ -219,33 +383,17 @@ struct LinkLoader: Sendable {
             var request = URLRequest(url: url)
             request.setValue(
                 kind == .page ? "text/html,application/xhtml+xml" : "image/*", forHTTPHeaderField: "Accept")
-            let (bytes, response) = try await session.bytes(
-                for: request, delegate: LinkRedirectDelegate(access: access))
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse else { throw Failure.unsupportedType }
-            guard (200..<300).contains(http.statusCode) else { throw Failure.badStatus(http.statusCode) }
-            let mimeType = http.mimeType?.lowercased() ?? ""
-            let accepts =
-                switch kind {
-                case .page: mimeType == "text/html" || mimeType == "application/xhtml+xml"
-                // 有的网站给 .ico 的类型不标准，交给解码时判断
-                case .image: mimeType.hasPrefix("image/") || mimeType == "application/octet-stream" || mimeType.isEmpty
+            let delegate = LinkDownloadDelegate(initialURL: url, kind: kind, access: access)
+            let task = session.dataTask(with: request)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    delegate.start(task: task, continuation: continuation)
                 }
-            guard accepts else { throw Failure.unsupportedType }
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count >= maximumSize { break }
-                // 读到 </head> 就够了
-                if kind == .page, byte == UInt8(ascii: ">"), data.suffix(headEnd.count).lowercased() == headEnd {
-                    break
-                }
+            } onCancel: {
+                delegate.cancel()
             }
-            return Response(data: data, url: http.url ?? url, charset: http.textEncodingName)
         }
     }
-
-    private static let headEnd = Data("</head>".utf8)
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -256,10 +404,4 @@ struct LinkLoader: Sendable {
         configuration.urlCache = nil
         return URLSession(configuration: configuration)
     }()
-}
-
-extension Data {
-    fileprivate func lowercased() -> Data {
-        Data(map { (65...90).contains($0) ? $0 + 32 : $0 })
-    }
 }

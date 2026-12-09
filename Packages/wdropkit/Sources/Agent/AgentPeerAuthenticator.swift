@@ -168,7 +168,12 @@ public struct AgentPeerAuthenticator: Sendable {
         "ruby", "perl", "php", "java", "dotnet", "osascript", "bash", "sh", "zsh", "fish",
     ]
 
-    private let requirementText: String
+    private final class CompiledRequirement: @unchecked Sendable {
+        let value: SecRequirement
+        init(_ value: SecRequirement) { self.value = value }
+    }
+
+    private let requirement: CompiledRequirement
     private let sessionApprovals: SessionApprovals
 
     /// The signing team is read from this app bundle so development and distribution use the same
@@ -182,8 +187,13 @@ public struct AgentPeerAuthenticator: Sendable {
             !identity.team.isEmpty,
             identity.team.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) })
         else { return nil }
-        requirementText =
+        let requirementText =
             "identifier \"wdrop-mcp\" and anchor apple generic and certificate leaf[subject.OU] = \"\(identity.team)\""
+        var compiled: SecRequirement?
+        guard SecRequirementCreateWithString(requirementText as CFString, [], &compiled) == errSecSuccess,
+            let compiled
+        else { return nil }
+        requirement = CompiledRequirement(compiled)
         sessionApprovals = SessionApprovals(changed: sessionAuthorizationsChanged)
     }
 
@@ -207,13 +217,9 @@ public struct AgentPeerAuthenticator: Sendable {
             pid > 1
         else { return nil }
 
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
-            let requirement
-        else { return nil }
         let attributes = [kSecGuestAttributeAudit as String: Data(bytes: &token, count: Int(tokenSize))]
         guard let helper = Self.guest(attributes),
-            SecCodeCheckValidity(helper, [], requirement) == errSecSuccess
+            SecCodeCheckValidity(helper, [], requirement.value) == errSecSuccess
         else { return nil }
 
         return identifyLauncher(of: pid)

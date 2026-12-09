@@ -11,8 +11,10 @@ public enum AgentFrameError: Error {
 /// A bounded line reader. One caller owns it for the lifetime of a stream.
 public struct AgentFrameReader {
     static let maxSize = 16 * 1024 * 1024
+    private static let compactionThreshold = 64 * 1024
     private let descriptor: Int32
     private var buffer = Data()
+    private var readOffset = 0
     private var scanned = 0
     private var chunk = [UInt8](repeating: 0, count: 16 * 1024)
 
@@ -21,19 +23,28 @@ public struct AgentFrameReader {
     public mutating func read() throws -> Data? {
         while true {
             if let newline = buffer[scanned...].firstIndex(of: 10) {
-                guard newline <= Self.maxSize else { throw AgentFrameError.tooLarge }
-                let frame = Data(buffer[..<newline])
-                buffer.removeSubrange(...newline)
-                scanned = 0
+                guard newline - readOffset <= Self.maxSize else { throw AgentFrameError.tooLarge }
+                let frame = Data(buffer[readOffset..<newline])
+                readOffset = newline + 1
+                scanned = readOffset
+                if readOffset == buffer.count {
+                    buffer.removeAll(keepingCapacity: buffer.count <= Self.compactionThreshold)
+                    readOffset = 0
+                    scanned = 0
+                } else if readOffset >= Self.compactionThreshold {
+                    buffer.removeSubrange(..<readOffset)
+                    readOffset = 0
+                    scanned = 0
+                }
                 return frame
             }
-            guard buffer.count <= Self.maxSize else { throw AgentFrameError.tooLarge }
+            guard buffer.count - readOffset <= Self.maxSize else { throw AgentFrameError.tooLarge }
             scanned = buffer.count
             let count = chunk.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
             if count > 0 {
                 buffer.append(contentsOf: chunk.prefix(count))
             } else if count == 0 {
-                guard buffer.isEmpty else { throw AgentFrameError.truncated }
+                guard readOffset == buffer.count else { throw AgentFrameError.truncated }
                 return nil
             } else if errno != EINTR {
                 throw AgentFrameError.system(errno)
@@ -42,17 +53,18 @@ public struct AgentFrameReader {
     }
 }
 
-public final class AgentFrameWriter: Sendable {
+public final class AgentFrameWriter: @unchecked Sendable {
     private let descriptor: Int32
     private let lock = NSLock()
+    private let encoder = JSONEncoder()
 
     public init(descriptor: Int32) { self.descriptor = descriptor }
 
     public func write(_ message: some Encodable) throws {
-        var frame = try JSONEncoder().encode(message)
-        guard frame.count <= AgentFrameReader.maxSize else { throw AgentFrameError.tooLarge }
-        frame.append(10)
         try lock.withLock {
+            var frame = try encoder.encode(message)
+            guard frame.count <= AgentFrameReader.maxSize else { throw AgentFrameError.tooLarge }
+            frame.append(10)
             try frame.withUnsafeBytes { bytes in
                 guard let start = bytes.baseAddress else { return }
                 var written = 0

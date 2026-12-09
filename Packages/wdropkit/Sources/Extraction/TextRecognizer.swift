@@ -44,7 +44,13 @@ public enum TextRecognizer {
 
     /// 单元测试用同一批图片把两种接口都跑一遍。
     static func recognize(_ source: Source, limit: Int, engine: Engine) async -> String? {
-        guard let pixels = pixelCount(of: source), pixels > 0, pixels <= maximumPixels else { return nil }
+        guard let imageSource = imageSource(of: source),
+            let size = dimensions(of: imageSource),
+            size.width > 0, size.height > 0,
+            let pixels = size.width.multipliedReportingOverflow(by: size.height).overflow
+                ? nil : size.width * size.height,
+            pixels <= maximumPixels
+        else { return nil }
         let lines: [String]
         do {
             switch source {
@@ -54,7 +60,11 @@ public enum TextRecognizer {
         } catch {
             return nil
         }
-        guard !Task.isCancelled, let image = supplementalImage(of: source) else {
+        guard !Task.isCancelled,
+            let image = autoreleasepool(invoking: {
+                supplementalImage(from: imageSource, width: size.width, height: size.height)
+            })
+        else {
             return searchableText(primary: lines, supplemental: [], limit: limit)
         }
         // SE-07：同一张小字号截图在不同尺寸下可能识别出不同的字，且错误结果也可能置信度为 1。
@@ -142,12 +152,13 @@ public enum TextRecognizer {
 
     /// 只给小图分配放大缓冲区，大图保持原来的单次识别。先查尺寸再解码，避免额外的大图内存峰值。
     static func supplementalImage(of source: Source) -> CGImage? {
-        guard let pixels = pixelCount(of: source), pixels > 0, pixels <= maximumSupplementalPixels / 4,
-            let imageSource = imageSource(of: source),
-            let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
-            let width = properties[kCGImagePropertyPixelWidth] as? Int,
-            let height = properties[kCGImagePropertyPixelHeight] as? Int,
-            max(width, height) <= 2_048,
+        guard let imageSource = imageSource(of: source), let size = dimensions(of: imageSource) else { return nil }
+        return supplementalImage(from: imageSource, width: size.width, height: size.height)
+    }
+
+    private static func supplementalImage(from imageSource: CGImageSource, width: Int, height: Int) -> CGImage? {
+        let pixels = width * height
+        guard pixels > 0, pixels <= maximumSupplementalPixels / 4, max(width, height) <= 2_048,
             let original = CGImageSourceCreateThumbnailAtIndex(
                 imageSource, 0,
                 [
@@ -166,17 +177,17 @@ public enum TextRecognizer {
 
     /// 剪贴板中的同一张图片可能有多种格式，选第一种读得了的。
     public static func isReadable(_ data: Data) -> Bool {
-        pixelCount(of: .data(data)) != nil
+        guard let source = imageSource(of: .data(data)) else { return false }
+        return dimensions(of: source) != nil
     }
 
     /// 只读图片的属性，不解码像素。内容库中的文件没有扩展名，由 ImageIO 按内容判断格式。
-    private static func pixelCount(of source: Source) -> Int? {
-        guard let image = imageSource(of: source),
-            let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+    private static func dimensions(of source: CGImageSource) -> (width: Int, height: Int)? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
             let height = properties[kCGImagePropertyPixelHeight] as? Int
         else { return nil }
-        return width * height
+        return (width, height)
     }
 
     private static func imageSource(of source: Source) -> CGImageSource? {

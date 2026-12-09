@@ -41,10 +41,30 @@ public struct DecisionClient: Sendable {
 
     public let configuration: ClassifierConfiguration
     private let session: URLSession
+    private let decisionURL: URL
+    private let modelsURL: URL
+    private let validCategoryKeys: Set<String>
+    private let jevQuestions: [String: JevQuestion]
+    private let openAIQuestions: [OpenAIQuestion]
 
     public init(configuration: ClassifierConfiguration, session: URLSession = .shared) {
         self.configuration = configuration
         self.session = session
+        self.decisionURL = configuration.provider.decisionURL(base: configuration.baseURL)
+        self.modelsURL = configuration.provider.modelsURL(base: configuration.baseURL)
+        let categories = configuration.categories
+        self.validCategoryKeys = Set(categories.map(\.key))
+        self.jevQuestions = [
+            Self.questionName: JevQuestion(
+                type: "choice", instructions: Self.instructions,
+                criteria: Dictionary(
+                    categories.map { ($0.key, $0.description) }, uniquingKeysWith: { first, _ in first }))
+        ]
+        self.openAIQuestions = [
+            OpenAIQuestion(
+                type: "choice", name: Self.questionName, instructions: Self.instructions,
+                choices: categories.map { .init(value: $0.key, description: $0.description) })
+        ]
     }
 
     /// 同样的服务，换一组选项。AI 类目候选试算时用（JV-13）。
@@ -56,7 +76,7 @@ public struct DecisionClient: Sendable {
 
     /// 判断条目属于哪个类目。
     public func decide(_ state: ClassificationState) async throws -> Decision {
-        var request = URLRequest(url: configuration.provider.decisionURL(base: configuration.baseURL))
+        var request = URLRequest(url: decisionURL)
         request.httpMethod = "POST"
         request.httpBody = try body(for: state)
         let data = try await send(request)
@@ -71,7 +91,7 @@ public struct DecisionClient: Sendable {
 
     /// JV-01：服务提供的模型。TypeSafe 列出别名；OpenAI 列出账号能用的全部模型。
     public func models() async throws -> [String] {
-        let data = try await send(URLRequest(url: configuration.provider.modelsURL(base: configuration.baseURL)))
+        let data = try await send(URLRequest(url: modelsURL))
         guard let list = try? JSONDecoder().decode(ModelList.self, from: data) else {
             throw ClassificationError.invalidResponse
         }
@@ -83,21 +103,15 @@ public struct DecisionClient: Sendable {
     private func body(for state: ClassificationState) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let categories = configuration.categories
         switch configuration.provider {
         case .typeSafe:
-            let question = JevQuestion(
-                type: "choice", instructions: Self.instructions,
-                criteria: Dictionary(uniqueKeysWithValues: categories.map { ($0.key, $0.description) }))
             return try encoder.encode(
-                JevRequest(model: configuration.model, state: state, questions: [Self.questionName: question]))
+                JevRequest(model: configuration.model, state: state, questions: jevQuestions))
         case .openAI:
             // OpenAI 的 `input` 是一段文字：把同样的内容写成 JSON 字符串
             let input = String(decoding: try encoder.encode(state), as: UTF8.self)
-            let question = OpenAIQuestion(
-                type: "choice", name: Self.questionName, instructions: Self.instructions,
-                choices: categories.map { .init(value: $0.key, description: $0.description) })
-            return try encoder.encode(OpenAIRequest(model: configuration.model, input: input, questions: [question]))
+            return try encoder.encode(
+                OpenAIRequest(model: configuration.model, input: input, questions: openAIQuestions))
         }
     }
 
@@ -142,8 +156,7 @@ public struct DecisionClient: Sendable {
             (answer, model, usage) = (found, response.model, response.usage)
         }
         if answer.type == "refusal" { throw ClassificationError.refused }
-        guard answer.type == "choice", let choice = answer.choice,
-            configuration.categories.contains(where: { $0.key == choice })
+        guard answer.type == "choice", let choice = answer.choice, validCategoryKeys.contains(choice)
         else { throw ClassificationError.invalidResponse }
         return Decision(
             choice: choice, confidence: answer.confidence ?? 0, model: model, inputTokens: usage?.inputTokens)
@@ -188,7 +201,7 @@ private struct JevRequest: Encodable {
     let questions: [String: JevQuestion]
 }
 
-private struct JevQuestion: Encodable {
+private struct JevQuestion: Encodable, Sendable {
     let type: String
     let instructions: String
     let criteria: [String: String]
@@ -200,8 +213,8 @@ private struct OpenAIRequest: Encodable {
     let questions: [OpenAIQuestion]
 }
 
-private struct OpenAIQuestion: Encodable {
-    struct Choice: Encodable {
+private struct OpenAIQuestion: Encodable, Sendable {
+    struct Choice: Encodable, Sendable {
         let value: String
         let description: String
     }
