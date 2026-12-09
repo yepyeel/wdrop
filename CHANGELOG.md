@@ -2,7 +2,7 @@
 
 这里的内容会显示在 App 的更新窗口和 GitHub Releases。
 
-## Unreleased
+## 1.4.0 - 2026-12-09
 
 ### 简体中文
 
@@ -10,11 +10,21 @@
 
 - 支持 macOS 14 Sonoma 及更高版本
 
+#### 改进
+
+- 优化管理窗口工具栏按钮与搜索框比例
+- 新建和编辑文本时改用系统原生滚动条
+
 ### English
 
 #### Added
 
 - wdrop now runs on macOS 14 Sonoma and later
+
+#### Changed
+
+- Refined management window toolbar button and search field proportions
+- Text entry now uses the native overlay scrollbar
 
 ## 1.3.12 - 2026-12-08
 
