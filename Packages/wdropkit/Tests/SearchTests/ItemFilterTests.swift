@@ -218,4 +218,44 @@ struct ItemFilterTests {
         let facets = try database.facets(of: ItemSearch(query: "meeting", in: .zone(.clipboard), limit: 50))
         #expect(Set(facets.kinds.map(\.value)) == [.text, .link])
     }
+
+    /// MW-01：`categoryCounts(in:)` 在普通条目、多分类堆、重复分类成员、软删除成员与空堆回退下必须与 `facets` 严格等价。
+    @Test func categoryCountsMatchesFacetsAcrossStacksAndDeletedMembers() throws {
+        func expectExactParity() throws {
+            let expected = try database.facets(of: ItemSearch(query: "", in: .zone(.library), limit: 1)).categories
+            let actual = try database.categoryCounts(in: .library)
+            #expect(actual == expected)
+        }
+
+        // 1. 普通条目与其他区域、未分类条目
+        try insert("Solo Code", zone: .library, category: "source_code")
+        try insert("Solo Note", zone: .library, category: "meeting_notes")
+        try insert("Uncategorized", zone: .library, category: nil)
+        try insert("Clipboard Code", zone: .clipboard, category: "source_code")
+        try expectExactParity()
+
+        // 2. 包含重复分类成员与不同分类成员的堆（每个分类对同一堆只计 1 次）
+        var stack = Item(zone: .library, storage: .copy, kind: .file, title: "Project Stack")
+        stack.category = "other"
+        var f1 = Item(zone: .library, storage: .copy, kind: .code, title: "A.swift")
+        f1.category = "source_code"
+        var f2 = Item(zone: .library, storage: .copy, kind: .code, title: "B.swift")
+        f2.category = "source_code"
+        var f3 = Item(zone: .library, storage: .copy, kind: .document, title: "Notes.md")
+        f3.category = "meeting_notes"
+        let savedStack = try database.insert(stack, files: [f1, f2, f3])
+        try expectExactParity()
+
+        // 3. 软删除部分成员与全部成员（全部成员软删除后无活跃子成员，回退到父堆的 category）
+        let children = try database.files(in: savedStack)
+        try database.markDeleted([children[2].id])
+        try expectExactParity()
+
+        try database.markDeleted([children[0].id, children[1].id])
+        try expectExactParity()
+
+        // 4. 整堆移入最近删除后不再计入库分类
+        try database.markDeleted([savedStack.id])
+        try expectExactParity()
+    }
 }

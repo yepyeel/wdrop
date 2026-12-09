@@ -87,7 +87,15 @@ final class ItemActions {
             case .relocate(let item): relocate(item)
             case .recategorize(let items): Task { await recategorize(items) }
             case .setCategory(let items, let category): try database.setCategory(category, for: items.map(\.id))
-            case .setSensitive(let item, let isSensitive): try database.setSensitive(isSensitive, for: [item.id])
+            case .setSensitive(let item, let isSensitive):
+                try database.setSensitive(isSensitive, for: [item.id])
+                if isSensitive, library.isStorageAvailable {
+                    let paths = library.store.paths
+                    let db = database
+                    Task.detached(priority: .utility) {
+                        await PreviewLoader.reconcileDiskThumbnails(in: paths, database: db)
+                    }
+                }
             case .addToCollection(let items, let collection): addToCollection(items, collection)
             case .addToNewCollection(let items): Task { await addToNewCollection(items) }
             case .removeFromCollection(let items, let collection): try removeFromCollection(items, collection)
@@ -244,9 +252,8 @@ final class ItemActions {
         guard !items.isEmpty else { return }
         let (content, copied) = try content(of: items, plainText: false)
         content.write(to: pasteboard)
-        for item in copied {
-            try database.markUsed(item.id, movesToFront: false)
-        }
+        let now = Date.now
+        try database.markUsed(copied.map { ($0.id, now) }, movesToFront: false)
         if copied.count < items.count {
             showToast(
                 "Copied text only · skipped ^[\(items.count - copied.count) item](inflect: true)",
@@ -679,6 +686,13 @@ final class ItemActions {
             return
         }
         let deletion = try database.deleteReversibly(ids)
+        if library.isStorageAvailable {
+            let paths = library.store.paths
+            let db = database
+            Task.detached(priority: .utility) {
+                await PreviewLoader.reconcileDiskThumbnails(in: paths, database: db)
+            }
+        }
         let message: LocalizedStringKey =
             switch (items.count, first.zone == .library) {
             case (1, true): "Moved to Recently Deleted"
@@ -719,6 +733,9 @@ final class ItemActions {
         let library = library
         Task.detached(priority: .utility) {
             try? library.cleanUp(Library.CleanupPolicy(userDefaults: .standard))
+            if library.isStorageAvailable {
+                await PreviewLoader.reconcileDiskThumbnails(in: library.store.paths, database: library.database)
+            }
         }
     }
 

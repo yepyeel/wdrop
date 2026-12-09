@@ -113,7 +113,7 @@ extension AppDatabase {
 
     /// 所有集合和其中的条目数；数据库变化时给出新的结果（侧边栏、「库 ▾」菜单、投放态用）。
     public func observeCollections() -> AsyncValueObservation<[ItemCollection.Summary]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             let counts = try Row.fetchAll(
                 db,
                 sql: """
@@ -135,7 +135,7 @@ extension AppDatabase {
     /// D-87：每个条目显示哪个集合的颜色，键是条目的 rowID（顶层条目）。条目在多个集合中时取最近加入的一个。
     /// 数据库变化时给出新的结果；只查成员表，条目本身的变化（如每次复制）不会触发。
     public func observeCollectionMemberships() -> AsyncValueObservation<[Int64: ItemCollection.ID]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Row.fetchAll(
                 db,
                 sql: """
@@ -219,7 +219,7 @@ extension AppDatabase {
             if db.changesCount > 0 { added.append(row["id"]) }
         }
         target.lastUsedAt = date
-        try target.update(db)
+        try target.update(db, columns: ["lastUsedAt"])
         return added
     }
 

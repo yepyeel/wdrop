@@ -100,12 +100,9 @@ struct FilterMenus: View {
         return name ?? bundleID
     }
 
-    /// 菜单中的图标按菜单项的高度缩小。
+    /// 菜单中的图标按菜单项的高度缩小（由 PreviewLoader 缓存，避免每次重绘复制 NSImage）。
     private func icon(for bundleID: String) -> NSImage? {
-        guard bundleID != Item.otherDeviceSource, let icon = cards.previews.appIcon(for: bundleID) else { return nil }
-        let small = icon.copy() as? NSImage
-        small?.size = NSSize(width: 16, height: 16)
-        return small
+        cards.previews.menuAppIcon(for: bundleID)
     }
 
     // MARK: - 时间

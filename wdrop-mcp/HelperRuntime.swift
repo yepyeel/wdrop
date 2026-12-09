@@ -104,7 +104,8 @@ struct HelperRuntime {
     private static func removeExitedCopies(in temporary: URL) {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard let entries = try? manager.contentsOfDirectory(at: temporary, includingPropertiesForKeys: Array(keys))
+        // 先只列文件名并按前缀过滤，避免对临时目录中数千个无关条目逐一 stat。
+        guard let entries = try? manager.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil)
         else { return }
         for entry in entries {
             guard let pid = ownerPID(of: entry), kill(pid, 0) == -1, errno == ESRCH,

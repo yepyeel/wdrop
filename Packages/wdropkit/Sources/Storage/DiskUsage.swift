@@ -30,11 +30,9 @@ extension Library {
         }
         usage.content = ContentStore.allocatedSize(of: paths.blobs)
         let thumbnails = ContentStore.allocatedSize(of: paths.thumbnails)
-        let outbox = ContentStore.allocatedSize(of: paths.outbox)
-        usage.cache = thumbnails + outbox
-        usage.clearableCache =
-            thumbnails
-            + Self.expiredExportSize(in: paths.outbox, olderThan: now.addingTimeInterval(-exportRetention))
+        let outbox = Self.outboxUsage(in: paths.outbox, olderThan: now.addingTimeInterval(-exportRetention))
+        usage.cache = thumbnails + outbox.total
+        usage.clearableCache = thumbnails + outbox.expired
         return usage
     }
 
@@ -79,18 +77,33 @@ extension Library {
         return try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
     }
 
-    private static func expiredExportSize(in outbox: URL, olderThan cutoff: Date) -> Int64 {
+    /// 单次遍历 `outbox` 同时汇总总占用和已过期导出占用，避免重复扫描整个导出目录。
+    private static func outboxUsage(in outbox: URL, olderThan cutoff: Date) -> (total: Int64, expired: Int64) {
         let manager = FileManager.default
-        guard (try? verifyDirectoryIfPresent(outbox, manager: manager)) == true,
-            let exports = try? manager.contentsOfDirectory(at: outbox, includingPropertiesForKeys: [.creationDateKey])
-        else { return 0 }
+        guard (try? verifyDirectoryIfPresent(outbox, manager: manager)) == true else {
+            return (ContentStore.allocatedSize(of: outbox), 0)
+        }
+        let keys: [URLResourceKey] = [.creationDateKey, .totalFileAllocatedSizeKey, .isDirectoryKey]
+        guard let exports = try? manager.contentsOfDirectory(at: outbox, includingPropertiesForKeys: keys) else {
+            return (0, 0)
+        }
+        let keySet = Set(keys)
         var total: Int64 = 0
+        var expired: Int64 = 0
         for export in exports {
-            let created = (try? export.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            if created < cutoff {
-                total += ContentStore.allocatedSize(of: export)
+            if Task.isCancelled { break }
+            autoreleasepool {
+                let values = try? export.resourceValues(forKeys: keySet)
+                let isDirectory = values?.isDirectory == true
+                let selfAllocated = Int64(values?.totalFileAllocatedSize ?? 0)
+                let size = isDirectory ? ContentStore.allocatedSize(of: export) : selfAllocated
+                total += isDirectory ? (size + selfAllocated) : size
+                let created = values?.creationDate ?? .distantPast
+                if created < cutoff {
+                    expired += size
+                }
             }
         }
-        return total
+        return (total, expired)
     }
 }

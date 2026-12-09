@@ -19,6 +19,9 @@ final class ClassificationController {
 
     private(set) var status: Status = .off
     @ObservationIgnored let keyStore = APIKeyStore()
+    /// 内存缓存已成功读取的非空 Keychain 密钥，避免无关 UserDefaults 写入重复触发 Keychain IPC；
+    /// 读取失败或为空时不缓存，确保开机钥匙串尚未解锁等临时状态可自愈。
+    @ObservationIgnored private var cachedKeys: [DecisionProvider: String] = [:]
     @ObservationIgnored private let library: Library
     @ObservationIgnored private var running: Run?
     @ObservationIgnored private let logger = Logger(subsystem: AppInfo.bundleIdentifier, category: "Classification")
@@ -45,10 +48,30 @@ final class ClassificationController {
         DecisionProvider(rawValue: defaults.string(forKey: Preferences.Key.classificationProvider) ?? "") ?? .typeSafe
     }
 
+    /// 保存或删除 API Key 后调用，刷新缓存的 Keychain 读取结果。
+    func invalidateCachedKey(for provider: DecisionProvider? = nil) {
+        if let provider {
+            cachedKeys.removeValue(forKey: provider)
+        } else {
+            cachedKeys.removeAll()
+        }
+    }
+
+    private func storedKey(for provider: DecisionProvider) -> String? {
+        if let cached = cachedKeys[provider] {
+            return cached
+        }
+        guard let fetched = keyStore.key(for: provider), !fetched.isEmpty else {
+            return nil
+        }
+        cachedKeys[provider] = fetched
+        return fetched
+    }
+
     /// 设置中的配置；`apiKey` 为 nil 时用钥匙串中保存的。没有 API Key 时为 nil。
     func configuration(provider: DecisionProvider? = nil, apiKey: String? = nil) -> ClassifierConfiguration? {
         let provider = provider ?? self.provider
-        guard let key = apiKey ?? keyStore.key(for: provider), !key.isEmpty else { return nil }
+        guard let key = apiKey ?? storedKey(for: provider), !key.isEmpty else { return nil }
         let settings = ClassificationPreferences(defaults: defaults).settings(for: provider)
         let baseURL = settings.baseURL.isEmpty ? nil : URL(string: settings.baseURL)
         return ClassifierConfiguration(

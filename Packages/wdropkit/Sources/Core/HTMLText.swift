@@ -30,84 +30,130 @@ public enum HTMLText {
     }
 
     private static func protectPreformattedWhitespace(_ html: String) -> String {
-        guard html.unicodeScalars.contains(where: { $0 == "\t" || $0 == "\n" || $0 == "\r" }) else { return html }
-        // 按 UnicodeScalar 扫描，避免 Swift 将 CRLF ("\r\n") 合并为单个 Character，同时安全处理截断标签。
-        let scalars = Array(html.unicodeScalars)
+        guard html.utf8.contains(where: { $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }) else { return html }
+        // 按 UnicodeScalar 视图直接索引扫描，避免分配整份 [UnicodeScalar] 数组，同时不把 CRLF 合并为单个 Character。
+        let scalars = html.unicodeScalars
+        let endIndex = scalars.endIndex
         var output = ""
-        output.reserveCapacity(html.count)
-        var index = 0
+        output.reserveCapacity(html.utf8.count)
+        var index = scalars.startIndex
         var preDepth = 0
 
+        @inline(__always)
         func isASCIILetter(_ scalar: UnicodeScalar) -> Bool {
             (scalar >= "a" && scalar <= "z") || (scalar >= "A" && scalar <= "Z")
         }
 
-        func isTagStart(at pos: Int) -> Bool {
-            guard pos + 1 < scalars.count else { return false }
-            let next = scalars[pos + 1]
+        @inline(__always)
+        func isTagStart(at pos: String.UnicodeScalarView.Index) -> Bool {
+            let nextPos = scalars.index(after: pos)
+            guard nextPos < endIndex else { return false }
+            let next = scalars[nextPos]
             return isASCIILetter(next) || next == "/" || next == "!" || next == "?"
         }
 
-        while index < scalars.count {
+        @inline(__always)
+        func isPreTagName(from start: String.UnicodeScalarView.Index, to end: String.UnicodeScalarView.Index) -> Bool {
+            guard start < end else { return false }
+            let p = scalars[start].value | 0x20
+            guard p == 0x70 else { return false }
+            let i1 = scalars.index(after: start)
+            guard i1 < end, (scalars[i1].value | 0x20) == 0x72 else { return false }
+            let i2 = scalars.index(after: i1)
+            guard i2 < end, (scalars[i2].value | 0x20) == 0x65 else { return false }
+            return scalars.index(after: i2) == end
+        }
+
+        var copyStart = index
+        while index < endIndex {
             if scalars[index] == "<" && isTagStart(at: index) {
-                if index + 3 < scalars.count && scalars[index + 1] == "!" && scalars[index + 2] == "-"
-                    && scalars[index + 3] == "-"
-                {
-                    var end = index + 4
-                    while end + 2 < scalars.count
-                        && !(scalars[end] == "-" && scalars[end + 1] == "-" && scalars[end + 2] == ">")
-                    {
-                        end += 1
+                let p1 = scalars.index(after: index)
+                if scalars[p1] == "!" {
+                    let p2 = scalars.index(after: p1)
+                    if p2 < endIndex && scalars[p2] == "-" {
+                        let p3 = scalars.index(after: p2)
+                        if p3 < endIndex && scalars[p3] == "-" {
+                            var end = scalars.index(after: p3)
+                            while end < endIndex {
+                                let e1 = scalars.index(after: end)
+                                guard e1 < endIndex else {
+                                    end = endIndex
+                                    break
+                                }
+                                let e2 = scalars.index(after: e1)
+                                guard e2 < endIndex else {
+                                    end = endIndex
+                                    break
+                                }
+                                if scalars[end] == "-" && scalars[e1] == "-" && scalars[e2] == ">" {
+                                    end = scalars.index(after: e2)
+                                    break
+                                }
+                                end = e1
+                            }
+                            index = end
+                            continue
+                        }
                     }
-                    let nextIndex = min(scalars.count, end + 3)
-                    output.unicodeScalars.append(contentsOf: scalars[index..<nextIndex])
-                    index = nextIndex
-                    continue
                 }
-                var end = index + 1
+                var end = p1
                 var quote: UnicodeScalar?
-                while end < scalars.count {
+                var prevScalar: UnicodeScalar = "<"
+                var closedWithGreater = false
+                while end < endIndex {
                     let scalar = scalars[end]
                     if let activeQuote = quote {
                         if scalar == activeQuote { quote = nil }
                     } else if scalar == "\"" || scalar == "'" {
                         quote = scalar
                     } else if scalar == ">" {
-                        end += 1
+                        end = scalars.index(after: end)
+                        closedWithGreater = true
                         break
                     }
-                    end += 1
+                    prevScalar = scalar
+                    end = scalars.index(after: end)
                 }
-                let isClosing = index + 1 < end && scalars[index + 1] == "/"
-                let nameStart = index + (isClosing ? 2 : 1)
+                let isClosing = p1 < end && scalars[p1] == "/"
+                let nameStart = isClosing ? scalars.index(after: p1) : p1
                 var nameEnd = nameStart
                 while nameEnd < end, isASCIILetter(scalars[nameEnd]) {
-                    nameEnd += 1
+                    nameEnd = scalars.index(after: nameEnd)
                 }
-                if nameEnd > nameStart,
-                    String(String.UnicodeScalarView(scalars[nameStart..<nameEnd])).lowercased() == "pre"
-                {
+                if isPreTagName(from: nameStart, to: nameEnd) {
                     if isClosing {
                         preDepth = max(0, preDepth - 1)
-                    } else if !(end >= index + 2 && scalars[end - 2] == "/" && scalars[end - 1] == ">") {
+                    } else if !(closedWithGreater && prevScalar == "/") {
                         preDepth += 1
                     }
                 }
-                output.unicodeScalars.append(contentsOf: scalars[index..<end])
                 index = end
                 continue
             }
             let scalar = scalars[index]
-            if scalar == "\t" {
-                output.append("&#9;")
-            } else if preDepth > 0 && scalar == "\n" {
-                output.append("&#10;")
-            } else if preDepth > 0 && scalar == "\r" {
-                output.append("&#13;")
+            let replacement: StaticString? =
+                if scalar == "\t" {
+                    "&#9;"
+                } else if preDepth > 0 && scalar == "\n" {
+                    "&#10;"
+                } else if preDepth > 0 && scalar == "\r" {
+                    "&#13;"
+                } else {
+                    nil
+                }
+            if let replacement {
+                if copyStart < index {
+                    output.append(contentsOf: html[copyStart..<index])
+                }
+                output.append("\(replacement)")
+                index = scalars.index(after: index)
+                copyStart = index
             } else {
-                output.unicodeScalars.append(scalar)
+                index = scalars.index(after: index)
             }
-            index += 1
+        }
+        if copyStart < endIndex {
+            output.append(contentsOf: html[copyStart..<endIndex])
         }
         return output
     }

@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import os
 
 /// 用户的类目列表（PRD-03 §6、D-84）：内置类目，加上停用、改名和自定义类目。保存在设置中；
 /// 变化后分类队列按新的选项重新开始。条目中保存的是类目的键，改名不影响已有的分类。
@@ -116,15 +117,25 @@ public struct CategoryCatalog: Codable, Equatable, Sendable {
 
     // MARK: - 保存
 
+    private static let decodeCache = OSAllocatedUnfairLock<(data: Data, catalog: CategoryCatalog)?>(initialState: nil)
+
     public static func stored(in defaults: UserDefaults = .standard) -> CategoryCatalog {
-        guard let data = defaults.data(forKey: Preferences.Key.classificationCategories),
-            let catalog = try? JSONDecoder().decode(CategoryCatalog.self, from: data)
-        else { return CategoryCatalog() }
+        guard let data = defaults.data(forKey: Preferences.Key.classificationCategories) else {
+            return CategoryCatalog()
+        }
+        if let cached = decodeCache.withLock({ $0 }), cached.data == data {
+            return cached.catalog
+        }
+        guard let catalog = try? JSONDecoder().decode(CategoryCatalog.self, from: data) else {
+            return CategoryCatalog()
+        }
+        decodeCache.withLock { $0 = (data, catalog) }
         return catalog
     }
 
     public func save(to defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(self) else { return }
         defaults.set(data, forKey: Preferences.Key.classificationCategories)
+        Self.decodeCache.withLock { $0 = (data, self) }
     }
 }

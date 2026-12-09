@@ -7,9 +7,85 @@ enum TextPreviewContent {
     static let horizontalPadding: CGFloat = 10
     static let lineSpacing: CGFloat = 4
 
+    private static let previewFont = NSFont.systemFont(ofSize: PreviewLoader.textSize)
+    private static let paragraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        return style
+    }()
+
+    private nonisolated final class CacheKey: NSObject {
+        let cardSize: CardSize
+        let terms: [String]
+        let text: String
+        private let cachedHash: Int
+
+        init(cardSize: CardSize, terms: [String], text: String) {
+            self.cardSize = cardSize
+            self.terms = terms
+            self.text = text
+            var hasher = Hasher()
+            hasher.combine(cardSize)
+            hasher.combine(terms)
+            hasher.combine(text)
+            self.cachedHash = hasher.finalize()
+        }
+
+        override var hash: Int { cachedHash }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? CacheKey else { return false }
+            return cachedHash == other.cachedHash && cardSize == other.cardSize && terms == other.terms
+                && text == other.text
+        }
+    }
+
+    private nonisolated final class CachedPreview {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private static let cache: NSCache<CacheKey, CachedPreview> = {
+        let cache = NSCache<CacheKey, CachedPreview>()
+        cache.countLimit = 400
+        return cache
+    }()
+
+    /// D-97：界面闲置释放缓存时同步清空搜索高亮排版缓存。
+    static func clearCache() {
+        cache.removeAllObjects()
+    }
+
+    /// 判断搜索匹配是否已在当前预览前缀的可见行数内，避免常见情况下多读一遍整篇长文。
+    static func hasVisibleMatch(
+        in text: String, richText: AttributedString?, highlight: SearchHighlight, cardSize: CardSize
+    ) -> Bool {
+        let preview = richText ?? AttributedString(String(text.prefix(limit)))
+        let displayed = String(preview.characters)
+        guard let match = highlight.firstRange(in: displayed) else { return false }
+        return isVisible(NSRange(match, in: displayed), in: preview, cardSize: cardSize)
+    }
+
     static func make(
         text: String, richText: AttributedString?, highlight: SearchHighlight?, cardSize: CardSize,
         loadFullText: (() -> String?)? = nil
+    ) -> AttributedString {
+        if let highlight, richText == nil, loadFullText == nil {
+            let key = CacheKey(cardSize: cardSize, terms: highlight.terms, text: text)
+            if let cached = cache.object(forKey: key) {
+                return cached.value
+            }
+            let built = build(text: text, richText: nil, highlight: highlight, cardSize: cardSize, loadFullText: nil)
+            cache.setObject(CachedPreview(built), forKey: key)
+            return built
+        }
+        return build(
+            text: text, richText: richText, highlight: highlight, cardSize: cardSize, loadFullText: loadFullText)
+    }
+
+    private static func build(
+        text: String, richText: AttributedString?, highlight: SearchHighlight?, cardSize: CardSize,
+        loadFullText: (() -> String?)?
     ) -> AttributedString {
         let preview = richText ?? AttributedString(String(text.prefix(limit)))
         guard let highlight else { return preview }
@@ -47,18 +123,30 @@ enum TextPreviewContent {
         let line = candidate(from: lineStart)
         if isVisible(line.match, in: AttributedString(line.text), cardSize: cardSize) { return line.text }
 
-        // 同一行很长时保留约半行的上下文；按实际字体测宽，有空格时从完整单词开始。
-        var start = match.lowerBound
+        // 同一行很长时保留约半行的上下文；二分查找最大合法回退步数（最多 7 次测宽替代 128 次线性测宽）。
         let contextWidth = (cardSize.size.width - horizontalPadding * 2) / 2
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: PreviewLoader.textSize)]
-        // 也限制字符数，避免大量零宽字符令测宽退化为全文扫描。
+        let attributes: [NSAttributedString.Key: Any] = [.font: previewFont]
+        var offsets: [String.Index] = [match.lowerBound]
+        offsets.reserveCapacity(129)
+        var cursor = match.lowerBound
         for _ in 0..<128 {
-            guard start > lineStart else { break }
-            let previous = text.index(before: start)
-            let context = NSAttributedString(string: String(text[previous..<match.lowerBound]), attributes: attributes)
-            if context.size().width > contextWidth { break }
-            start = previous
+            guard cursor > lineStart else { break }
+            cursor = text.index(before: cursor)
+            offsets.append(cursor)
         }
+        var lo = 0
+        var hi = offsets.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            let width = (String(text[offsets[mid]..<match.lowerBound]) as NSString).size(withAttributes: attributes)
+                .width
+            if width <= contextWidth {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        var start = offsets[lo]
         if start > lineStart, !text[text.index(before: start)].isWhitespace,
             let space = text[start..<match.lowerBound].firstIndex(where: \.isWhitespace)
         {
@@ -78,12 +166,10 @@ enum TextPreviewContent {
         let all = NSRange(location: 0, length: storage.length)
         storage.enumerateAttribute(.font, in: all) { font, range, _ in
             if font == nil {
-                storage.addAttribute(.font, value: NSFont.systemFont(ofSize: PreviewLoader.textSize), range: range)
+                storage.addAttribute(.font, value: previewFont, range: range)
             }
         }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = lineSpacing
-        storage.addAttribute(.paragraphStyle, value: paragraph, range: all)
+        storage.addAttribute(.paragraphStyle, value: paragraphStyle, range: all)
 
         let container = NSTextContainer(
             size: CGSize(width: cardSize.size.width - horizontalPadding * 2, height: .greatestFiniteMagnitude))

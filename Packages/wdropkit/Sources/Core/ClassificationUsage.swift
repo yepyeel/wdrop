@@ -68,7 +68,8 @@ extension AppDatabase {
         provider: String, in date: Date = .now, calendar: Calendar = .current
     ) -> AsyncValueObservation<ClassificationUsage> {
         let month = Self.usageMonth(of: date, calendar: calendar)
-        return ValueObservation.tracking { db in try Self.classificationUsage(provider: provider, month: month, in: db)
+        return ValueObservation.trackingConstantRegion { db in
+            try Self.classificationUsage(provider: provider, month: month, in: db)
         }
         .removeDuplicates()
         .values(in: writer)

@@ -70,6 +70,7 @@ final class ManagementWindowController: NSWindowController, NSWindowDelegate, It
     /// 打开窗口，「管理与设置」回到上次看的位置，⌘, 打开上次看的设置页（D-63）。
     func show(_ destination: ManagementModel.Destination) {
         model.previews.resumeLoading()
+        model.collections.resumeMemberships()
         model.isWindowOpen = true
         model.open(destination)
         // PRD-00 §11：打开管理窗口时临时显示 Dock 图标，关闭后隐藏；Sheet 打开时也要成为前台（MW-01）
@@ -85,8 +86,9 @@ final class ManagementWindowController: NSWindowController, NSWindowDelegate, It
         onVisibilityChange()
     }
 
-    /// SH-11：只卸载浏览内容；设置页面的未保存输入和窗口布局继续保留。
+    /// SH-11：只卸载浏览内容与闲置撤销闭包；设置页面的未保存输入和窗口布局继续保留。
     func releaseIdleContent() {
+        actions.undoAction = nil
         model.releaseIdleContent()
         window?.contentView?.layoutSubtreeIfNeeded()
     }

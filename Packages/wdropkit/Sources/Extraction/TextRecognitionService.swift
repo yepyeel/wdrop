@@ -78,19 +78,32 @@ public struct TextRecognitionService: Sendable {
             }
             return await recognize(.file(url))
         }
-        // 剪贴板中的图片：一次复制多张时，每张是一个 itemIndex（CB-03）。每张取第一种读得了的图片格式，
-        // 只剩预览时识别预览图（CB-06）；文字按顺序汇总，和其他条目一样最多 4,000 个字。
-        let formats = (try? library.database.representations(of: item)) ?? []
+        // 剪贴板中的图片：一次复制多张时，每张是一个 itemIndex（CB-03）。先只读格式元数据，
+        // 按组筛选可读的图片后再按需读取单个 BLOB，避免把整条剪贴板的所有富文本与大 TIFF 一起读进内存。
+        let candidates: [(itemIndex: Int, positions: [Int])] =
+            (try? library.database.withRepresentationSnapshot(of: item.id, inlineByteLimit: 0) { _, metadata, _ in
+                var grouped: [Int: [Int]] = [:]
+                for meta in metadata where UTType(meta.type)?.conforms(to: .image) == true {
+                    grouped[meta.itemIndex, default: []].append(meta.position)
+                }
+                return grouped.sorted { $0.key < $1.key }.map { (itemIndex: $0.key, positions: $0.value) }
+            }) ?? []
         var texts: [String] = []
-        for (_, image) in Dictionary(grouping: formats, by: \.itemIndex).sorted(by: { $0.key < $1.key }) {
-            guard
-                let format = image.first(where: {
-                    UTType($0.type)?.conforms(to: .image) == true && isReadable($0.data)
-                })
-            else { continue }
-            if let text = await recognize(.data(format.data)) { texts.append(text) }
+        for group in candidates {
+            let winningData: Data? =
+                (try? library.database.withRepresentationSnapshot(of: item.id, inlineByteLimit: 0) { _, _, loadData in
+                    for position in group.positions {
+                        if let data = try loadData(group.itemIndex, position), isReadable(data) {
+                            return data
+                        }
+                    }
+                    return nil
+                }) ?? nil
+            guard let data = winningData else { continue }
+            if let text = await recognize(.data(data)) { texts.append(text) }
             guard !Task.isCancelled else { return nil }
         }
-        return texts.isEmpty ? nil : TextExtractor.tidy(texts.joined(separator: "\n"), limit: TextExtractor.defaultLimit)
+        return texts.isEmpty
+            ? nil : TextExtractor.tidy(texts.joined(separator: "\n"), limit: TextExtractor.defaultLimit)
     }
 }

@@ -58,7 +58,11 @@ final class ImagePreviewCanvas: NSView {
             controls.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -20),
         ])
         scrollView.onZoom = { [weak zoomState] zoom in
-            zoomState?.magnification = zoom
+            guard let zoomState else { return }
+            // 工具栏只展示整数百分比，避免 120Hz 捏合缩放时浮点微抖触发不必要的 SwiftUI 重排。
+            if Int((zoom * 100).rounded()) != Int((zoomState.magnification * 100).rounded()) {
+                zoomState.magnification = zoom
+            }
         }
         setImage(image)
     }

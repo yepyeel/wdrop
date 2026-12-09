@@ -26,9 +26,9 @@ extension AppDatabase {
 
     /// 等待识别的条目数；数据库变化时给出新的值。
     public func observeRecognitionBacklog() -> AsyncValueObservation<Int> {
-        ValueObservation.tracking { db in try Item.filter(Self.needsRecognition).fetchCount(db) }
+        ValueObservation.trackingConstantRegion { db in try Item.filter(Self.needsRecognition).fetchCount(db) }
             .removeDuplicates()
-            .values(in: writer)
+            .values(in: writer, bufferingPolicy: .bufferingNewest(1))
     }
 
     /// 写回识别出的文字，没有文字时只记下识别过。只改这两列，不覆盖同时进行的其他改动；
@@ -49,8 +49,9 @@ extension AppDatabase {
                 else { return }
             }
             // SE-07：升级后的补识别可能碰到暂时读不了的图片，不清掉之前仍能用于搜索的文字。
+            let updatedText = text ?? item.recognizedText
             try Item.filter(Item.Columns.id == id).updateAll(
-                db, Item.Columns.recognizedText.set(to: text ?? item.recognizedText),
+                db, Item.Columns.recognizedText.set(to: updatedText),
                 Item.Columns.recognizedAt.set(to: date))
             if let parent = item.parentRowID { try Self.refreshStackText(parent, in: db) }
         }
@@ -60,6 +61,6 @@ extension AppDatabase {
     /// 搜索时命中整个堆。
     static func stackRecognizedText(of files: [Item]) -> String? {
         let texts = files.compactMap(\.recognizedText)
-        return texts.isEmpty ? nil : String(texts.joined(separator: "\n").prefix(stackTextLimit))
+        return texts.isEmpty ? nil : boundedJoined(texts, limit: stackTextLimit)
     }
 }

@@ -97,13 +97,19 @@ enum AgentScriptIdentity {
         }
         guard let file else { return nil }
 
+        let preloadBytes = preloadVariables.map { Array($0.utf8) }
+        let pwdBytes: [UInt8] = [0x50, 0x57, 0x44]  // "PWD"
         var directory: String?
         while let field = nextField(), !field.isEmpty {
             guard let separator = field.firstIndex(of: 61) else { continue }  // "="
-            let name = String(decoding: field[..<separator], as: UTF8.self)
+            let nameSlice = field[..<separator]
             let value = field[field.index(after: separator)...]
-            if preloadVariables.contains(name), !value.isEmpty { return nil }
-            if name == "PWD" { directory = String(bytes: value, encoding: .utf8) }
+            if !value.isEmpty, preloadBytes.contains(where: { nameSlice.elementsEqual($0) }) {
+                return nil
+            }
+            if nameSlice.elementsEqual(pwdBytes) {
+                directory = String(bytes: value, encoding: .utf8)
+            }
         }
         return (file, directory)
     }

@@ -106,7 +106,12 @@ final class ManagementModel {
         didSet { limit = Self.pageSize }
     }
     var selection: Set<Item.ID> = []
-    private(set) var result = ItemRows()
+    private(set) var result = ItemRows() {
+        didSet {
+            rowByID = Dictionary(result.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    @ObservationIgnored private var rowByID: [Item.ID: ItemRow] = [:]
     /// SE-06：网格中当前结果的卡片上高亮的搜索词，和结果一起更新。
     private(set) var highlight: SearchHighlight?
     /// 换到侧边栏中的另一个位置后，第一次读到结果之前为 false：期间不显示「没有条目」。
@@ -166,6 +171,7 @@ final class ManagementModel {
         selection = []
         anchor = nil
         limit = Self.pageSize
+        TextPreviewContent.clearCache()
     }
 
     // MARK: - 视图
@@ -201,6 +207,25 @@ final class ManagementModel {
     struct Request: Equatable {
         var search: ItemSearch
         var generation: Int
+    }
+
+    /// 当前筛选菜单的分面请求；刻意排除 `sort` 和 `limit`，避免改排序或点击「显示更多」重复跑四维分面聚合。
+    struct FacetsRequest: Equatable {
+        var search: ItemSearch
+        var generation: Int
+    }
+
+    var facetsRequest: FacetsRequest? {
+        guard isWindowOpen, let section, let scope = Self.scope(for: section) else { return nil }
+        var filter = filterSelection.itemFilter(now: filterReferenceDate)
+        if case .category(let key) = section {
+            filter.category = key
+        }
+        return FacetsRequest(
+            search: ItemSearch(
+                query: query, in: scope, filter: filter, sort: nil, limit: 1,
+                categoryKeys: CategoryName.keys(matching:)),
+            generation: contentGeneration)
     }
 
     var request: Request? {
@@ -261,12 +286,12 @@ final class ManagementModel {
         }
     }
 
-    /// U-06：筛选菜单按当前搜索结果统计选项；离开页面或换筛选后丢弃旧结果。
-    func observeFacets(_ request: Request) async {
-        guard !Task.isCancelled, self.request == request else { return }
+    /// U-06：筛选菜单按当前搜索结果统计选项；离开页面或换筛选后丢弃旧结果，排序和翻页不重复查询。
+    func observeFacets(_ request: FacetsRequest) async {
+        guard !Task.isCancelled, self.facetsRequest == request else { return }
         do {
             for try await facets in database.observeFacets(request.search) {
-                guard !Task.isCancelled, self.request == request else { return }
+                guard !Task.isCancelled, self.facetsRequest == request else { return }
                 self.facets = facets
             }
         } catch is CancellationError {
@@ -279,17 +304,16 @@ final class ManagementModel {
         filterSelection = .init()
     }
 
-    /// 侧边栏「分类」：库中有哪些分类和各自的数量。
+    /// 侧边栏「分类」：使用单条覆盖索引聚合查询，无需跑四维全量分面统计。
     func observeCategories() async {
         guard !Task.isCancelled, isWindowOpen, !isContentReleased else { return }
         let generation = contentGeneration
         do {
-            let search = ItemSearch(query: "", in: .zone(.library), limit: 1)
-            for try await facets in database.observeFacets(search) {
+            for try await categories in database.observeCategoryCounts(in: .library) {
                 guard !Task.isCancelled, isWindowOpen, !isContentReleased,
                     generation == contentGeneration
                 else { return }
-                categories = facets.categories
+                self.categories = categories
             }
         } catch is CancellationError {
         } catch {
@@ -328,7 +352,8 @@ final class ManagementModel {
 
     var primarySelectedRow: ItemRow? {
         guard selection.count == 1, let id = selection.first else { return nil }
-        return result.rows.first { $0.id == id }
+        _ = result
+        return rowByID[id]
     }
 
     /// 右键菜单作用的条目，按列表中的顺序。在选中的条目上右键时是全部选中的条目，否则只有这一个（同 Finder）。

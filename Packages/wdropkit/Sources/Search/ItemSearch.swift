@@ -104,7 +104,8 @@ public struct ItemSearch: Sendable, Equatable {
     private static let isFile = "(item.storage != 'copy' OR item.blobHash IS NOT NULL OR item.isStack = 1)"
 
     public func fetch(_ db: Database) throws -> [Item] {
-        try Item.fetchAll(db, sql: sql(selecting: "item.*"), arguments: arguments)
+        let built = buildSelectSQL(selecting: "item.*")
+        return try Item.fetchAll(db, sql: built.sql, arguments: built.arguments)
     }
 
     /// MW-01、CB-35：管理窗口中的行，全文只取开头一段（见 `ItemRow`）。
@@ -113,29 +114,65 @@ public struct ItemSearch: Sendable, Equatable {
     }
 
     fileprivate func fetchRows(_ db: Database, size: String) throws -> [ItemRow] {
-        try Row.fetchAll(db, sql: sql(selecting: ItemRow.selection(in: db, size: size)), arguments: arguments)
-            .map(ItemRow.init)
+        let built = buildSelectSQL(selecting: try ItemRow.selection(in: db, size: size))
+        return try Row.fetchAll(db, sql: built.sql, arguments: built.arguments).map(ItemRow.init)
     }
 
     /// 不限条数时一共有多少个结果。
     public func count(_ db: Database) throws -> Int {
-        let (from, conditions, arguments) = query(excluding: [])
+        let built = query(excluding: [])
         return try Int.fetchOne(
-            db, sql: "SELECT COUNT(*) \(from) WHERE \(conditions.joined(separator: " AND "))",
-            arguments: StatementArguments(arguments)) ?? 0
+            db, sql: "SELECT COUNT(*) \(built.from) WHERE \(built.conditions.joined(separator: " AND "))",
+            arguments: StatementArguments(built.arguments)) ?? 0
     }
 
-    private var arguments: StatementArguments {
-        StatementArguments(query(excluding: []).arguments)
-    }
-
-    private func sql(selecting columns: String) -> String {
-        let (from, conditions, _) = query(excluding: [])
+    /// 构造一次查询 SQL 与参数：FTS5 相关度排序先用 `MATERIALIZED` CTE 选出分页内的 `rowID` 再回表读取宽列与大小。
+    private func buildSelectSQL(
+        selecting columns: String
+    ) -> (sql: String, arguments: StatementArguments) {
+        let built = query(excluding: [])
+        let whereSQL = built.conditions.joined(separator: " AND ")
         let offset = agentConstraints?.offset ?? 0
-        return """
-            SELECT \(columns) \(from) WHERE \(conditions.joined(separator: " AND "))
+        if fullTextPattern != nil && sort == nil {
+            let scoreExpr = """
+                bm25(item_fts, 5.0, 1.0, 1.0)
+                    / (1.0 + (julianday('now') - julianday(item.createdAt)) / 30.0)
+                """
+            if agentConstraints != nil {
+                let sql = """
+                    WITH ranked AS MATERIALIZED (
+                        SELECT item.rowID AS _rowID, (\(scoreExpr)) AS _score, item.createdAt AS _createdAt
+                        \(built.from)
+                        WHERE \(whereSQL)
+                        ORDER BY _score, _createdAt DESC, _rowID DESC
+                        LIMIT \(limit) OFFSET \(offset)
+                    )
+                    SELECT \(columns)
+                    FROM ranked JOIN item ON item.rowID = ranked._rowID
+                    ORDER BY ranked._score, ranked._createdAt DESC, ranked._rowID DESC
+                    """
+                return (sql, StatementArguments(built.arguments))
+            } else {
+                let sql = """
+                    WITH ranked AS MATERIALIZED (
+                        SELECT item.rowID AS _rowID, (\(scoreExpr)) AS _score
+                        \(built.from)
+                        WHERE \(whereSQL)
+                        ORDER BY _score
+                        LIMIT \(limit) OFFSET \(offset)
+                    )
+                    SELECT \(columns)
+                    FROM ranked JOIN item ON item.rowID = ranked._rowID
+                    ORDER BY ranked._score
+                    """
+                return (sql, StatementArguments(built.arguments))
+            }
+        }
+        let sql = """
+            SELECT \(columns) \(built.from) WHERE \(whereSQL)
             ORDER BY \(order) LIMIT \(limit) OFFSET \(offset)
             """
+        return (sql, StatementArguments(built.arguments))
     }
 
     private var order: String {
@@ -177,6 +214,7 @@ public struct ItemSearch: Sendable, Equatable {
     /// 按存储方式、来源和实际存在的类型/分类组合分组，再汇总；一个堆在每个选项中只算一次。
     public func facets(_ db: Database) throws -> ItemFacets {
         let (from, conditions, arguments) = query(excluding: [.kind, .storage, .sourceApp, .category])
+        let decoder = JSONDecoder()
         let groups = try Row.fetchAll(
             db,
             sql: """
@@ -195,7 +233,7 @@ public struct ItemSearch: Sendable, Equatable {
                     item.storage, isFile, item.sourceApp
                 """,
             arguments: StatementArguments(arguments)
-        ).map(Group.init)
+        ).map { try Group($0, decoder: decoder) }
 
         func total<Key: Hashable>(
             excluding dimension: ItemFilter.Dimension, by keys: (Group, [Member]) -> [Key]
@@ -245,8 +283,8 @@ public struct ItemSearch: Sendable, Equatable {
         let name: String?
         let count: Int
 
-        init(_ row: Row) throws {
-            members = try JSONDecoder().decode([Member].self, from: Data((row["members"] as String).utf8))
+        init(_ row: Row, decoder: JSONDecoder) throws {
+            members = try decoder.decode([Member].self, from: Data((row["members"] as String).utf8))
             storage = (row["storage"] as String?).flatMap(StorageMode.init)
             isFile = row["isFile"]
             sourceApp = row["sourceApp"]
@@ -399,10 +437,28 @@ public struct ItemSearch: Sendable, Equatable {
 }
 
 extension AppDatabase {
+    /// 注册搜索/筛选涉及的常量观察区域，让 GRDB 在 WAL 并发读连接上执行重查而非阻塞唯一写连接。
+    private static func registerSearchAccess(
+        for search: ItemSearch, includesSize: Bool, in db: Database
+    ) throws {
+        try db.registerAccess(to: Item.all())
+        if includesSize {
+            try db.registerAccess(to: Table("itemRepSize").all())
+        }
+        if case .collection = search.scope {
+            try db.registerAccess(to: Table("collectionItem").all())
+            try db.registerAccess(to: Table("itemCollection").all())
+        } else if search.agentConstraints != nil {
+            try db.registerAccess(to: Table("collectionItem").all())
+            try db.registerAccess(to: Table("itemCollection").all())
+        }
+    }
+
     /// 搜索结果；数据库变化时重新搜索（SE-01）。
     public func observe(_ search: ItemSearch) -> AsyncValueObservation<[Item]> {
-        ValueObservation.tracking { db in
-            try search.fetch(db)
+        ValueObservation.trackingConstantRegion { db in
+            try Self.registerSearchAccess(for: search, includesSize: false, in: db)
+            return try search.fetch(db)
         }
         .removeDuplicates()
         .values(in: writer)
@@ -410,11 +466,60 @@ extension AppDatabase {
 
     /// 筛选菜单的选项和数量（SE-03）；数据库变化时重新统计。
     public func observeFacets(_ search: ItemSearch) -> AsyncValueObservation<ItemFacets> {
-        ValueObservation.tracking { db in
-            try search.facets(db)
+        ValueObservation.trackingConstantRegion { db in
+            try Self.registerSearchAccess(for: search, includesSize: false, in: db)
+            return try search.facets(db)
         }
         .removeDuplicates()
         .values(in: writer)
+    }
+
+    /// MW-01：管理窗口侧边栏「分类」专用轻量统计，跳过来源、存储方式、类型与 JSON 分组计算。
+    public func observeCategoryCounts(in zone: Zone) -> AsyncValueObservation<[ItemFacets.Option<String>]> {
+        ValueObservation.trackingConstantRegion { db in
+            try db.registerAccess(to: Item.all())
+            return try Self.fetchCategoryCounts(in: zone, db: db)
+        }
+        .removeDuplicates()
+        .values(in: writer)
+    }
+
+    public func categoryCounts(in zone: Zone) throws -> [ItemFacets.Option<String>] {
+        try writer.read { db in
+            try Self.fetchCategoryCounts(in: zone, db: db)
+        }
+    }
+
+    private static func fetchCategoryCounts(in zone: Zone, db: Database) throws -> [ItemFacets.Option<String>] {
+        let zoneValue = zone.rawValue
+        // 非堆顶层条目直接按 category 聚合；堆条目按成员去重计入（无匹配活跃成员时退回父条目的 category）。
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT category, SUM(cnt) AS total FROM (
+                    SELECT item.category AS category, COUNT(*) AS cnt
+                    FROM item
+                    WHERE item.zone = ? AND item.deletedAt IS NULL AND item.parentRowID IS NULL
+                        AND item.isStack = 0 AND item.category IS NOT NULL
+                    GROUP BY item.category
+                    UNION ALL
+                    SELECT memberCategory AS category, COUNT(*) AS cnt FROM (
+                        SELECT DISTINCT parent.rowID,
+                            COALESCE(child.category, CASE WHEN child.rowID IS NULL THEN parent.category END) AS memberCategory
+                        FROM item parent
+                        LEFT JOIN item child
+                            ON child.parentRowID = parent.rowID AND child.deletedAt IS NULL
+                        WHERE parent.zone = ? AND parent.deletedAt IS NULL AND parent.parentRowID IS NULL
+                            AND parent.isStack = 1
+                    )
+                    WHERE memberCategory IS NOT NULL
+                    GROUP BY memberCategory
+                )
+                GROUP BY category
+                ORDER BY total DESC, category ASC
+                """,
+            arguments: [zoneValue, zoneValue])
+        return rows.map { ItemFacets.Option(value: $0["category"], count: $0["total"]) }
     }
 
     public func facets(of search: ItemSearch) throws -> ItemFacets {
@@ -431,8 +536,9 @@ extension AppDatabase {
 
     /// SH-20：底部栏只观察卡片所需的文本开头和字数，不统计全部结果或查询列表用的格式大小。
     public func observeCardRows(_ search: ItemSearch) -> AsyncValueObservation<[ItemRow]> {
-        ValueObservation.tracking { db in
-            try search.fetchRows(db, size: "0")
+        ValueObservation.trackingConstantRegion { db in
+            try Self.registerSearchAccess(for: search, includesSize: false, in: db)
+            return try search.fetchRows(db, size: "0")
         }
         .removeDuplicates()
         .values(in: writer)
@@ -440,8 +546,9 @@ extension AppDatabase {
 
     /// MW-01、CB-35：管理窗口中的行和结果的总数；数据库变化时重新读取。
     public func observeRows(_ search: ItemSearch) -> AsyncValueObservation<ItemRows> {
-        ValueObservation.tracking { db in
-            ItemRows(rows: try search.fetchRows(db), totalCount: try search.count(db))
+        ValueObservation.trackingConstantRegion { db in
+            try Self.registerSearchAccess(for: search, includesSize: true, in: db)
+            return ItemRows(rows: try search.fetchRows(db), totalCount: try search.count(db))
         }
         .removeDuplicates()
         .values(in: writer)

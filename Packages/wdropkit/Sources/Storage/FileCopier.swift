@@ -66,6 +66,7 @@ enum FileCopier {
 
     private final class Context {
         let source: URL
+        let sourcePath: String
         let progress: Progress?
         let requiresCloning: Bool
         var copyNeedsConfirmation = false
@@ -79,6 +80,7 @@ enum FileCopier {
 
         init(source: URL, progress: Progress?, requiresCloning: Bool) {
             self.source = source
+            self.sourcePath = source.path
             self.progress = progress
             self.requiresCloning = requiresCloning
         }
@@ -105,14 +107,18 @@ enum FileCopier {
         switch (what, stage) {
         case (COPYFILE_RECURSE_FILE, COPYFILE_START):
             context.current = 0
-            if let source, let destination,
-                String(cString: source) != context.source.path,
-                let target = metadataTarget(for: URL(filePath: String(cString: source)))
-            {
-                let output = URL(filePath: String(cString: destination))
-                    .deletingLastPathComponent().appending(path: target.lastPathComponent)
-                context.metadata.append((URL(filePath: String(cString: source)), output))
-                return COPYFILE_SKIP
+            // 绝大多数文件不是 `._*` AppleDouble 伴随文件：先零分配检查 C 字符串文件名，再构造 URL。
+            if let source, let destination, hasAppleDoublePrefix(source) {
+                let sourceString = String(cString: source)
+                if sourceString != context.sourcePath {
+                    let sourceURL = URL(filePath: sourceString)
+                    if let target = metadataTarget(for: sourceURL) {
+                        let output = URL(filePath: String(cString: destination))
+                            .deletingLastPathComponent().appending(path: target.lastPathComponent)
+                        context.metadata.append((sourceURL, output))
+                        return COPYFILE_SKIP
+                    }
+                }
             }
         case (COPYFILE_COPY_DATA, COPYFILE_PROGRESS):
             var copied: off_t = 0
@@ -125,6 +131,13 @@ enum FileCopier {
             break
         }
         return COPYFILE_CONTINUE
+    }
+
+    @inline(__always)
+    private static func hasAppleDoublePrefix(_ path: UnsafePointer<CChar>) -> Bool {
+        let slash = strrchr(path, Int32(UInt8(ascii: "/")))
+        let base: UnsafePointer<CChar> = slash.map { UnsafePointer($0.advanced(by: 1)) } ?? path
+        return base[0] == CChar(UInt8(ascii: ".")) && base[1] == CChar(UInt8(ascii: "_")) && base[2] != 0
     }
 
     /// 只识别带 AppleDouble 魔数、版本且有对应普通文件/目录的伴随文件。

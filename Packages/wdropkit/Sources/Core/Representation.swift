@@ -18,6 +18,21 @@ public struct Representation: Codable, Equatable, Sendable {
         }
     }
 
+    /// 不含 `data` BLOB 的表示元数据，供预览与 OCR 先按类型与长度筛选再按需加载单份数据。
+    public struct Metadata: Equatable, Sendable {
+        public let itemIndex: Int
+        public let position: Int
+        public let type: String
+        public let byteCount: Int
+
+        public init(itemIndex: Int, position: Int, type: String, byteCount: Int) {
+            self.itemIndex = itemIndex
+            self.position = position
+            self.type = type
+            self.byteCount = byteCount
+        }
+    }
+
     public var itemRowID: Int64
     public var itemIndex: Int
     /// 同一项中的第几种格式，越靠前越优先。
@@ -73,8 +88,11 @@ public struct Representation: Codable, Equatable, Sendable {
     /// 解码 `public.url` 中的非文件网址（例如 `NSURL` 写入剪贴板的 `https://...`）；文件 URL 由文件链路单独处理。
     public static func decodeNonFileURL(_ data: Data) -> String? {
         guard let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !raw.isEmpty, !raw.lowercased().hasPrefix("file:")
+            !raw.isEmpty
         else { return nil }
+        if raw.count >= 5, raw.prefix(5).caseInsensitiveCompare("file:") == .orderedSame {
+            return nil
+        }
         return raw
     }
 }
@@ -117,6 +135,87 @@ extension AppDatabase {
     ) throws -> Data? {
         try writer.read { db in
             try Self.firstRepresentation(of: id, matchingType: matches, in: db)?.data
+        }
+    }
+
+    /// SH-20、SE-07：在同一个只读事务快照内先读取轻量元数据（不含大 BLOB），再按需读取被选中的单份 `data`。
+    /// 字节数不超过 `inlineByteLimit` 的小型表示在同一次查询中内联带回（单次 SQL 往返），避免额外往返；
+    /// 更大的 BLOB（例如 20 MB 图片或超大 HTML）仅在 `loadData` 显式选中时才按主键延迟读取。
+    public func withRepresentationSnapshot<Result: Sendable>(
+        of id: Item.ID,
+        inlineByteLimit: Int = 32 * 1_024,
+        _ body:
+            @Sendable (
+                _ item: Item,
+                _ metadata: [Representation.Metadata],
+                _ loadData: (_ itemIndex: Int, _ position: Int) throws -> Data?
+            ) throws -> Result
+    ) throws -> Result? {
+        try writer.read { db in
+            guard let item = try Item.filter(Item.Columns.id == id).fetchOne(db),
+                let rowID = item.rowID
+            else { return nil }
+            var metadata: [Representation.Metadata] = []
+            var inlineData: [Int64: Data] = [:]
+            if inlineByteLimit > 0 {
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT itemIndex, position, type, length(data) AS byteCount,
+                            CASE WHEN length(data) <= ? THEN data ELSE NULL END AS inlineData
+                        FROM "representation" WHERE itemRowID = ?
+                        ORDER BY itemIndex, position
+                        """,
+                    arguments: [inlineByteLimit, rowID])
+                metadata.reserveCapacity(rows.count)
+                for row in rows {
+                    let itemIndex: Int = row["itemIndex"]
+                    let position: Int = row["position"]
+                    let type: String = row["type"]
+                    let byteCount: Int = row["byteCount"]
+                    metadata.append(
+                        Representation.Metadata(
+                            itemIndex: itemIndex, position: position, type: type, byteCount: byteCount))
+                    if let data: Data = row["inlineData"] {
+                        let key = (Int64(itemIndex) << 32) | Int64(UInt32(truncatingIfNeeded: position))
+                        inlineData[key] = data
+                    }
+                }
+            } else {
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT itemIndex, position, type, length(data) AS byteCount
+                        FROM "representation" WHERE itemRowID = ?
+                        ORDER BY itemIndex, position
+                        """,
+                    arguments: [rowID])
+                metadata = rows.map {
+                    Representation.Metadata(
+                        itemIndex: $0["itemIndex"],
+                        position: $0["position"],
+                        type: $0["type"],
+                        byteCount: $0["byteCount"])
+                }
+            }
+            var loadStatement: Statement?
+            return try body(item, metadata) { itemIndex, position in
+                let key = (Int64(itemIndex) << 32) | Int64(UInt32(truncatingIfNeeded: position))
+                if let cached = inlineData[key] {
+                    return cached
+                }
+                let statement: Statement
+                if let existing = loadStatement {
+                    statement = existing
+                } else {
+                    statement = try db.cachedStatement(
+                        sql:
+                            #"SELECT data FROM "representation" WHERE itemRowID = ? AND itemIndex = ? AND position = ?"#
+                    )
+                    loadStatement = statement
+                }
+                return try Data.fetchOne(statement, arguments: [rowID, itemIndex, position])
+            }
         }
     }
 

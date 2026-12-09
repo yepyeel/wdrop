@@ -84,6 +84,7 @@ extension AppDatabase {
                     else { continue }
                 }
                 if preservingNewerCopies, existing.createdAt >= item.createdAt { return existing }
+                let sourceNameChanged = existing.sourceAppName != item.sourceAppName
                 existing.createdAt = item.createdAt
                 // 再次复制是一次新的捕获，按新的时间判断是否自动分类（D-46）
                 existing.addedAt = nil
@@ -91,7 +92,9 @@ extension AppDatabase {
                 existing.sourceAppName = item.sourceAppName
                 // CB-15：旧记录也采用本次的自动识别结果；D-36：用户手动标记或取消标记的优先。
                 existing.isSensitive = existing.sensitivityOverride ?? item.isSensitive
-                try existing.update(db)
+                var columns = ["createdAt", "addedAt", "sourceApp", "isSensitive"]
+                if sourceNameChanged { columns.append("sourceAppName") }
+                try existing.update(db, columns: columns)
                 return existing
             }
         }
@@ -142,30 +145,41 @@ extension AppDatabase {
     /// 撤销期内的条目很快会被彻底删除，不计入。
     public func clipboardHistorySize() throws -> Int64 {
         try writer.read { db in
-            try Int64.fetchOne(db, sql: "SELECT COALESCE(SUM(size), 0) FROM (\(Self.clipboardItemSizes))") ?? 0
+            try Self.clipboardHistorySize(in: db)
         }
     }
 
-    /// 剪贴板中每个没有删除的顶层条目占用的空间；图片和文件排在前面，再按从旧到新排列（CB-32 的删除顺序）。
-    /// `length()` 只读取格式的长度，不读取内容。
-    private static let clipboardItemSizes = """
-        SELECT rowID,
-            (kind = 'image' OR storage != 'copy' OR blobHash IS NOT NULL OR isStack) AS isImageOrFile,
-            (SELECT COALESCE(SUM(length(data)), 0) FROM representation WHERE itemRowID = item.rowID) AS size
+    private static func clipboardHistorySize(in db: Database) throws -> Int64 {
+        try Int64.fetchOne(
+            db,
+            sql: """
+                SELECT COALESCE(SUM(rs.totalBytes), 0)
+                FROM item
+                JOIN itemRepSize rs ON rs.itemRowID = item.rowID
+                WHERE item.zone = 'clipboard' AND item.deletedAt IS NULL AND item.parentRowID IS NULL
+                """) ?? 0
+    }
+
+    /// 剪贴板中每个占用空间的顶层条目；图片和文件排在前面，再按从旧到新排列（CB-32 的删除顺序）。
+    private static let clipboardSizedItems = """
+        SELECT item.rowID,
+            (item.kind = 'image' OR item.storage != 'copy' OR item.blobHash IS NOT NULL OR item.isStack) AS isImageOrFile,
+            rs.totalBytes AS size
         FROM item
-        WHERE zone = 'clipboard' AND deletedAt IS NULL AND parentRowID IS NULL
-        ORDER BY isImageOrFile DESC, createdAt, rowID
+        JOIN itemRepSize rs ON rs.itemRowID = item.rowID
+        WHERE item.zone = 'clipboard' AND item.deletedAt IS NULL AND item.parentRowID IS NULL AND rs.totalBytes > 0
+        ORDER BY isImageOrFile DESC, item.createdAt, item.rowID
         """
 
     private static func trimClipboardHistory(toTotalSize maximum: Int64, in db: Database) throws -> Int {
-        let sizes = try Row.fetchAll(db, sql: clipboardItemSizes).map {
-            (rowID: $0["rowID"] as Int64, size: $0["size"] as Int64)
-        }
-        var total = sizes.reduce(0) { $0 + $1.size }
+        var total = try clipboardHistorySize(in: db)
+        guard total > maximum else { return 0 }
+        let cursor = try Row.fetchCursor(db, sql: clipboardSizedItems)
         var removed: [Int64] = []
-        for item in sizes where total > maximum && item.size > 0 {
-            removed.append(item.rowID)
-            total -= item.size
+        while total > maximum, let row = try cursor.next() {
+            let size: Int64 = row["size"]
+            removed.append(row["rowID"])
+            total -= size
         }
         guard !removed.isEmpty else { return 0 }
         return try Item.filter(removed.contains(Item.Columns.rowID)).deleteAll(db)
@@ -195,6 +209,35 @@ extension AppDatabase {
                 db,
                 Item.Columns.isSensitive.set(to: isSensitive),
                 Item.Columns.sensitivityOverride.set(to: isSensitive))
+        }
+    }
+
+    /// CB-15、CB-30：磁盘缩略图缓存对账用，返回所有当前有效、未删除、非敏感图片条目的内容指纹。
+    public func activeImageContentHashes() throws -> Set<String> {
+        try writer.read { db in
+            let hashes = try String.fetchAll(
+                db,
+                sql: """
+                    SELECT DISTINCT contentHash FROM item
+                    WHERE deletedAt IS NULL AND isSensitive = 0 AND kind = ? AND contentHash IS NOT NULL
+                    """,
+                arguments: [ItemKind.image.rawValue])
+            return Set(hashes)
+        }
+    }
+
+    /// CB-15、D-36：磁盘缩略图落盘前后核对条目仍未删除、非敏感且内容未变，避免写盘与删除/标敏感竞态。
+    public func isImageEligibleForDiskThumbnail(id: Item.ID, contentHash: String) throws -> Bool {
+        try writer.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: """
+                    SELECT EXISTS(
+                        SELECT 1 FROM item
+                        WHERE id = ? AND deletedAt IS NULL AND isSensitive = 0 AND kind = ? AND contentHash = ?
+                    )
+                    """,
+                arguments: [id, ItemKind.image.rawValue, contentHash]) ?? false
         }
     }
 }

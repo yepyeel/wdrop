@@ -23,19 +23,14 @@ nonisolated enum CodeHighlighting {
         let isKnownCode = category.map(codeCategories.contains) ?? false
         guard let language = CodeSyntax.language(of: text, isKnownCode: isKnownCode) else { return nil }
         let shown = String(text.prefix(limit))
-        var result = AttributedString()
-        var cursor = shown.startIndex
-        for token in CodeSyntax.tokens(in: shown, language: language) {
-            if cursor < token.range.lowerBound {
-                result += AttributedString(String(shown[cursor..<token.range.lowerBound]))
-            }
-            var part = AttributedString(String(shown[token.range]))
-            part.swiftUI.foregroundColor = color(for: token.kind)
-            result += part
-            cursor = token.range.upperBound
-        }
-        if cursor < shown.endIndex {
-            result += AttributedString(String(shown[cursor...]))
+        let tokens = CodeSyntax.tokens(in: shown, language: language)
+        var result = AttributedString(shown)
+        // 单次原位着色：避免逐 token 构造 2T+1 个临时 String / AttributedString 并反复拼接。
+        for token in tokens {
+            guard let lower = AttributedString.Index(token.range.lowerBound, within: result),
+                let upper = AttributedString.Index(token.range.upperBound, within: result)
+            else { continue }
+            result[lower..<upper].swiftUI.foregroundColor = color(for: token.kind)
         }
         return result
     }

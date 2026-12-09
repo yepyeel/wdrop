@@ -45,6 +45,13 @@ final class AppServices {
             database: database, ownBundleID: AppInfo.bundleIdentifier,
             policy: ClipboardPolicy(userDefaults: .standard),
             pendingDirectory: databaseError == nil ? library.store.paths.clipboardPending : nil)
+        if databaseError == nil {
+            let paths = library.store.paths
+            let recorderDatabase = database
+            clipboardRecorder.onHistoryDidTrim = {
+                await PreviewLoader.reconcileDiskThumbnails(in: paths, database: recorderDatabase)
+            }
+        }
         clipboardRecorder.isEnabled = UserDefaults.standard.bool(forKey: Preferences.Key.recordsClipboard)
         classification = ClassificationController(library: library)
         agentAccess = AgentAccessController(library: library)
@@ -86,6 +93,7 @@ final class AppServices {
         guard library.isStorageAvailable else { return }
         do {
             try library.cleanUp(policy)
+            await PreviewLoader.reconcileDiskThumbnails(in: library.store.paths, database: library.database)
             try library.checkLibraryReferences()
         } catch {
             logger.error("maintenance failed: \(error.localizedDescription, privacy: .public)")

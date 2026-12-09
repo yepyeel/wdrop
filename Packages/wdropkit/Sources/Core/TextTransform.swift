@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// 右键「文本变换 ▸」（CB-26）：把条目的文字变换后粘贴，不改动原条目。
 public enum TextTransform: CaseIterable, Sendable {
@@ -42,24 +43,42 @@ public enum TextTransform: CaseIterable, Sendable {
     /// 按 UTF-8 字节处理，耗时和长度成正比：单条最大 20 MB（CB-06）约 0.2 s。JSON 的结构字符都是 ASCII，
     /// 多字节字符的每个字节都不小于 0x80，不会被当成结构字符。
     static func reformatJSON(_ text: String, pretty: Bool) -> String? {
+        let formatted: String?? = text.utf8.withContiguousStorageIfAvailable { buffer in
+            guard let base = buffer.baseAddress else { return nil }
+            let data = Data(
+                bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: buffer.count, deallocator: .none)
+            guard (try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)) != nil else {
+                return nil
+            }
+            return formatValidatedJSON(buffer, pretty: pretty)
+        }
+        if let formatted { return formatted }
         let bytes = Array(text.utf8)
         guard (try? JSONSerialization.jsonObject(with: Data(bytes), options: .fragmentsAllowed)) != nil else {
             return nil
         }
+        return bytes.withUnsafeBufferPointer { formatValidatedJSON($0, pretty: pretty) }
+    }
+
+    private static func formatValidatedJSON(_ bytes: UnsafeBufferPointer<UInt8>, pretty: Bool) -> String {
         var output: [UInt8] = []
         output.reserveCapacity(pretty ? bytes.count * 2 : bytes.count)
         var depth = 0
         var isInString = false
         var isEscaped = false
 
+        @inline(__always)
         func newline() {
             guard pretty else { return }
             output.append(UInt8(ascii: "\n"))
-            output.append(contentsOf: repeatElement(UInt8(ascii: " "), count: depth * 2))
+            if depth > 0 {
+                output.append(contentsOf: repeatElement(UInt8(ascii: " "), count: depth * 2))
+            }
         }
 
+        let count = bytes.count
         var index = 0
-        while index < bytes.count {
+        while index < count {
             let byte = bytes[index]
             index += 1
             if isInString {
@@ -81,8 +100,8 @@ public enum TextTransform: CaseIterable, Sendable {
                 output.append(byte)
                 // 空的对象和数组写在一行
                 var next = index
-                while next < bytes.count, Self.isJSONWhitespace(bytes[next]) { next += 1 }
-                if next < bytes.count,
+                while next < count, Self.isJSONWhitespace(bytes[next]) { next += 1 }
+                if next < count,
                     bytes[next] == (byte == UInt8(ascii: "{") ? UInt8(ascii: "}") : UInt8(ascii: "]"))
                 {
                     output.append(bytes[next])
@@ -110,6 +129,7 @@ public enum TextTransform: CaseIterable, Sendable {
         return String(decoding: output, as: UTF8.self)
     }
 
+    @inline(__always)
     private static func isJSONWhitespace(_ byte: UInt8) -> Bool {
         byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\n")
             || byte == UInt8(ascii: "\r")
@@ -118,12 +138,24 @@ public enum TextTransform: CaseIterable, Sendable {
     // MARK: - Base64 和 URL
 
     private static func decodeBase64(_ text: String) -> String? {
-        var base64 = String(text.filter { !$0.isWhitespace })
-            .replacing("-", with: "+")
-            .replacing("_", with: "/")
-        guard !base64.isEmpty else { return nil }
-        base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
-        guard let data = Data(base64Encoded: base64) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(text.utf8.count + 4)
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace { continue }
+            guard scalar.isASCII else { return nil }
+            let byte = UInt8(scalar.value)
+            switch byte {
+            case UInt8(ascii: "-"): bytes.append(UInt8(ascii: "+"))
+            case UInt8(ascii: "_"): bytes.append(UInt8(ascii: "/"))
+            default: bytes.append(byte)
+            }
+        }
+        guard !bytes.isEmpty else { return nil }
+        let padding = (4 - bytes.count % 4) % 4
+        if padding > 0 {
+            bytes.append(contentsOf: repeatElement(UInt8(ascii: "="), count: padding))
+        }
+        guard let data = Data(base64Encoded: Data(bytes)) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -133,13 +165,63 @@ public enum TextTransform: CaseIterable, Sendable {
 
     // MARK: - 时间戳
 
+    private struct FormatterKey: Hashable {
+        let format: String
+        let timeZoneID: String
+    }
+
+    private struct FormatterCache: @unchecked Sendable {
+        var isoWithFraction: ISO8601DateFormatter?
+        var isoStandard: ISO8601DateFormatter?
+        var dateFormatters: [FormatterKey: DateFormatter] = [:]
+
+        mutating func parseISO8601(_ text: String) -> Date? {
+            if isoWithFraction == nil {
+                let f = ISO8601DateFormatter()
+                f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                isoWithFraction = f
+            }
+            if let date = isoWithFraction?.date(from: text) { return date }
+            if isoStandard == nil {
+                let f = ISO8601DateFormatter()
+                f.formatOptions = .withInternetDateTime
+                isoStandard = f
+            }
+            return isoStandard?.date(from: text)
+        }
+
+        mutating func formatter(format: String, timeZone: TimeZone) -> DateFormatter {
+            let key = FormatterKey(format: format, timeZoneID: timeZone.identifier)
+            if let cached = dateFormatters[key], cached.timeZone == timeZone {
+                return cached
+            }
+            if dateFormatters.count > 64 {
+                dateFormatters.removeAll(keepingCapacity: true)
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = timeZone
+            formatter.dateFormat = format
+            formatter.isLenient = false
+            dateFormatters[key] = formatter
+            return formatter
+        }
+    }
+
+    private static let formatterCache = OSAllocatedUnfairLock(initialState: FormatterCache())
+    private static let dateFormats = [
+        "yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd",
+        "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy/MM/dd",
+    ]
+
     private static func convertTimestamp(_ text: String, timeZone: TimeZone) -> String? {
         if let digits = text.wholeMatch(of: /-?(\d{1,16})/)?.output.1, let value = Int64(text) {
             // 12 位以上是毫秒：秒数要到公元 33658 年才有 12 位
             let isMilliseconds = digits.count >= 12
             let date = Date(timeIntervalSince1970: isMilliseconds ? Double(value) / 1_000 : Double(value))
-            return formatter(isMilliseconds ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss", timeZone)
-                .string(from: date)
+            let format = isMilliseconds ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
+            return formatterCache.withLock { $0.formatter(format: format, timeZone: timeZone).string(from: date) }
         }
         guard let date = parseDate(text, timeZone: timeZone) else { return nil }
         return String(Int64(date.timeIntervalSince1970.rounded(.down)))
@@ -147,27 +229,14 @@ public enum TextTransform: CaseIterable, Sendable {
 
     /// 常见的日期写法：ISO 8601（带时区），以及不带时区的本地时间。
     private static func parseDate(_ text: String, timeZone: TimeZone) -> Date? {
-        for options: ISO8601DateFormatter.Options in [
-            [.withInternetDateTime, .withFractionalSeconds], .withInternetDateTime,
-        ] {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = options
-            if let date = iso.date(from: text) { return date }
+        formatterCache.withLock { cache in
+            if let date = cache.parseISO8601(text) { return date }
+            for format in dateFormats {
+                if let date = cache.formatter(format: format, timeZone: timeZone).date(from: text) {
+                    return date
+                }
+            }
+            return nil
         }
-        let formats = [
-            "yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd",
-            "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy/MM/dd",
-        ]
-        return formats.lazy.compactMap { formatter($0, timeZone).date(from: text) }.first
-    }
-
-    private static func formatter(_ format: String, _ timeZone: TimeZone) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timeZone
-        formatter.dateFormat = format
-        formatter.isLenient = false
-        return formatter
     }
 }

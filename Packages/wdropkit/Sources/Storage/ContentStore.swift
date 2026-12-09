@@ -257,9 +257,10 @@ public struct ContentStore: Sendable {
         let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .isDirectoryKey]
         guard let values = try? url.resourceValues(forKeys: keys) else { return 0 }
         guard values.isDirectory == true else { return Int64(values.totalFileAllocatedSize ?? 0) }
+        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys))
+        else { return 0 }
         var total: Int64 = 0
-        let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys))
-        for case let file as URL in enumerator ?? FileManager.DirectoryEnumerator() {
+        while !Task.isCancelled, let file = autoreleasepool(invoking: { enumerator.nextObject() as? URL }) {
             total += Int64((try? file.resourceValues(forKeys: keys))?.totalFileAllocatedSize ?? 0)
         }
         return total

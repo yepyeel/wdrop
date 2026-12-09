@@ -47,7 +47,9 @@ public final class PasteboardMonitor {
             while !Task.isCancelled {
                 guard let interval = self?.currentInterval else { return }
                 do {
-                    try await Task.sleep(for: interval)
+                    // 允许适度定时器合并，降低空闲唤醒频率；短周期测试保持毫秒级响应。
+                    let tolerance = min(interval / 10, .milliseconds(200))
+                    try await Task.sleep(for: interval, tolerance: tolerance)
                 } catch {
                     // CB-12：stop() 取消等待时立即结束，不能再读取一次暂停后的内容。
                     return

@@ -14,11 +14,12 @@ public struct ClassificationPlan: Sendable {
         var ids: [Item.ID] = []
         var estimatedTokens = 0
         let overhead = Self.overhead(categories: categories)
+        let encoder = JSONEncoder()
         try database.forEachClassificationPreview(
             zones: zones, ignoredApps: ignoredApps, reclassify: reclassify, excerptLength: excerptLength
         ) { item in
             ids.append(item.id)
-            estimatedTokens += Self.estimate(item, excerptLength: excerptLength, overhead: overhead)
+            estimatedTokens += Self.estimate(item, excerptLength: excerptLength, overhead: overhead, encoder: encoder)
         }
         self.ids = ids
         self.estimatedTokens = estimatedTokens
@@ -28,7 +29,10 @@ public struct ClassificationPlan: Sendable {
     init(items: [Item], excerptLength: Int, categories: [CategoryDefinition] = Categories.automatic) {
         ids = items.map(\.id)
         let overhead = Self.overhead(categories: categories)
-        estimatedTokens = items.reduce(0) { $0 + Self.estimate($1, excerptLength: excerptLength, overhead: overhead) }
+        let encoder = JSONEncoder()
+        estimatedTokens = items.reduce(0) {
+            $0 + Self.estimate($1, excerptLength: excerptLength, overhead: overhead, encoder: encoder)
+        }
     }
 
     private static func overhead(categories: [CategoryDefinition]) -> Int {
@@ -37,13 +41,29 @@ public struct ClassificationPlan: Sendable {
             + categories.reduce(100) { $0 + Self.tokens($1.key + $1.description) + 8 }
     }
 
-    private static func estimate(_ item: Item, excerptLength: Int, overhead: Int) -> Int {
+    private static func estimate(_ item: Item, excerptLength: Int, overhead: Int, encoder: JSONEncoder) -> Int {
         let length = max(0, min(excerptLength, 4_000))
         let state = ClassificationState(item: item, excerptLength: length)
-        let encoded = (try? JSONEncoder().encode(state)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let encodedTokens = (try? encoder.encode(state)).map(Self.utf8Tokens) ?? 0
         // 尚未完成提取的文件按允许的摘录上限预留，不能为了估算触发文件读取或占位文件下载。
         let unextracted = item.isFile && item.extractedAt == nil ? length : 0
-        return overhead + Self.tokens(encoded) + unextracted
+        return overhead + encodedTokens + unextracted
+    }
+
+    /// 直接按合法 UTF-8 字节统计 ASCII 与非 ASCII 标量数，省去逐条构造临时 `String`。
+    private static func utf8Tokens(_ data: Data) -> Int {
+        data.withUnsafeBytes { raw in
+            var ascii = 0
+            var other = 0
+            for byte in raw {
+                if byte < 0x80 {
+                    ascii += 1
+                } else if byte >= 0xC0 {
+                    other += 1
+                }
+            }
+            return (ascii + 3) / 4 + other
+        }
     }
 
     private static func tokens(_ text: String) -> Int {

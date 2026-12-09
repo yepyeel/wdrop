@@ -41,6 +41,9 @@ public final class ClipboardRecorder {
     /// 没有新的复制时也定期清理，敏感内容才能按时删除（CB-15）。
     static let trimInterval: Duration = .seconds(10 * 60)
 
+    /// CB-15、CB-30：历史自动清理、手动清空或条目被自动判为敏感后回调，用于同步对账清理磁盘缩略图缓存。
+    @ObservationIgnored public var onHistoryDidTrim: (@Sendable () async -> Void)?
+
     @ObservationIgnored private let database: AppDatabase
     @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private let ownBundleID: String
@@ -84,6 +87,11 @@ public final class ClipboardRecorder {
             self?.updateMonitor()
         }
         saveQueue.didDrain = { [weak self] in self?.trimHistory() }
+        saveQueue.didSaveSensitive = { [weak self] in
+            // CB-15：重复复制时旧记录可能被自动改判为敏感，立即触发缩略图对账清理。
+            guard let onTrim = self?.onHistoryDidTrim else { return }
+            Task.detached(priority: .utility) { await onTrim() }
+        }
     }
 
     public func start() {
@@ -166,6 +174,9 @@ public final class ClipboardRecorder {
         try await saveQueue.clear(since: date) { @concurrent in
             try database.clearClipboardHistory(since: date)
         }
+        if let onHistoryDidTrim {
+            await onHistoryDidTrim()
+        }
     }
 
     /// 只在需要时检查剪贴板：重新开始检查时，期间的变化不算新内容。
@@ -236,7 +247,10 @@ public final class ClipboardRecorder {
                 let policy = policy
                 do {
                     try await saveQueue.prune(policy: policy)
-                    try await Self.trimInBackground(database, policy: policy)
+                    let deleted = try await Self.trimInBackground(database, policy: policy)
+                    if deleted > 0, let onHistoryDidTrim {
+                        await onHistoryDidTrim()
+                    }
                 } catch {
                     logger.error("clipboard cleanup failed: \(error.localizedDescription, privacy: .public)")
                 }
@@ -246,11 +260,11 @@ public final class ClipboardRecorder {
     }
 
     @concurrent
-    private static func trimInBackground(_ database: AppDatabase, policy: ClipboardPolicy) async throws {
+    private static func trimInBackground(_ database: AppDatabase, policy: ClipboardPolicy) async throws -> Int {
         try trim(database, policy: policy)
     }
 
-    private nonisolated static func trim(_ database: AppDatabase, policy: ClipboardPolicy) throws {
+    private nonisolated static func trim(_ database: AppDatabase, policy: ClipboardPolicy) throws -> Int {
         try database.trimClipboardHistory(
             olderThan: policy.retention.map { Date.now.addingTimeInterval(-$0) },
             keepingAtMost: policy.maximumItemCount,

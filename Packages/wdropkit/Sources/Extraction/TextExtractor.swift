@@ -58,36 +58,51 @@ public enum TextExtractor {
     // MARK: - 各种格式
 
     private static func pdf(_ url: URL, limit: Int) -> Result {
-        guard let document = PDFDocument(url: url) else { return Result() }
-        guard !document.isLocked else { return Result(pageCount: document.pageCount) }
-        var text = ""
-        for index in 0..<min(document.pageCount, pdfPageLimit) {
-            if let page = document.page(at: index)?.string {
-                text += page + "\n"
+        autoreleasepool {
+            guard let document = PDFDocument(url: url) else { return Result() }
+            let totalPages = document.pageCount
+            guard !document.isLocked else { return Result(pageCount: totalPages) }
+            var text = ""
+            var charCount = 0
+            for index in 0..<min(totalPages, pdfPageLimit) {
+                if let page = document.page(at: index)?.string {
+                    text += page
+                    text += "\n"
+                    charCount += page.count + 1
+                }
+                if charCount >= limit { break }
             }
-            if text.count >= limit { break }
+            return Result(text: tidy(text, limit: limit), pageCount: totalPages)
         }
-        return Result(text: tidy(text, limit: limit), pageCount: document.pageCount)
     }
+
+    private static let supportedDocumentTypes: [(UTType, NSAttributedString.DocumentType)] = [
+        (UTType.rtfd, .rtfd),
+        (UTType.flatRTFD, .rtfd),
+        (UTType.rtf, .rtf),
+        (UTType("com.microsoft.word.doc"), .docFormat),
+        (UTType("org.openxmlformats.wordprocessingml.document"), .officeOpenXML),
+        (UTType("com.microsoft.word.wordml"), .wordML),
+        (UTType("org.oasis-open.opendocument.text"), .openDocument),
+    ].compactMap { type, docType in type.map { ($0, docType) } }
+
+    private static let supportedPlainTextTypes: [UTType] = {
+        var types: [UTType] = [
+            .plainText, .sourceCode, .script, .json, .xml, .yaml, .commaSeparatedText, .tabSeparatedText, .log,
+        ]
+        if let markdown = UTType("net.daringfireball.markdown") {
+            types.append(markdown)
+        }
+        return types
+    }()
 
     /// 系统能直接解析的富文本文档。必须指明类型：不指明时系统会自己判断，遇到 HTML 会用到只能在主线程使用的网页解析。
     private static func documentType(for type: UTType) -> NSAttributedString.DocumentType? {
-        let types: [(String, NSAttributedString.DocumentType)] = [
-            (UTType.rtfd.identifier, .rtfd),
-            (UTType.flatRTFD.identifier, .rtfd),
-            (UTType.rtf.identifier, .rtf),
-            ("com.microsoft.word.doc", .docFormat),
-            ("org.openxmlformats.wordprocessingml.document", .officeOpenXML),
-            ("com.microsoft.word.wordml", .wordML),
-            ("org.oasis-open.opendocument.text", .openDocument),
-        ]
-        return types.first { UTType($0.0).map(type.conforms) == true }?.1
+        supportedDocumentTypes.first { type.conforms(to: $0.0) }?.1
     }
 
     private static func isPlainText(_ type: UTType) -> Bool {
-        [UTType.plainText, .sourceCode, .script, .json, .xml, .yaml, .commaSeparatedText, .tabSeparatedText, .log]
-            .contains { type.conforms(to: $0) }
-            || UTType("net.daringfireball.markdown").map(type.conforms) == true
+        supportedPlainTextTypes.contains { type.conforms(to: $0) }
     }
 
     /// 只读文件开头：日志等文本文件可能很大。UTF-8 每个字最多 4 个字节，多读一些保证够 `limit` 个字。

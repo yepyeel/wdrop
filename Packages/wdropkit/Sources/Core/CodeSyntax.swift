@@ -37,7 +37,7 @@ public enum CodeSyntax {
     public static func language(of text: String, isKnownCode: Bool = false) -> Language? {
         let sample = text.prefix(sampleLimit)
         guard let first = sample.first(where: { !$0.isWhitespace }) else { return nil }
-        if first == "{" || first == "[", (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil {
+        if first == "{" || first == "[", isValidJSON(text, opening: first) {
             return .json
         }
         if first == "<", isMarkup(sample) { return .markup }
@@ -46,34 +46,74 @@ public enum CodeSyntax {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
                 .prefix(200))
+        var cachedLooksLikeCode: Bool?
+        func linesLookLikeCode() -> Bool {
+            if let cachedLooksLikeCode { return cachedLooksLikeCode }
+            let value = looksLikeCode(lines)
+            cachedLooksLikeCode = value
+            return value
+        }
         // CB-27：SQL 可能以多行说明开头，判断代码特征时也看去掉开头注释后的正文。
         if let statement = sqlStatement(in: lines),
-            isKnownCode || looksLikeCode(lines)
+            isKnownCode || linesLookLikeCode()
                 || looksLikeCode(statement.split(whereSeparator: \.isNewline).map(String.init))
         {
             return .sql
         }
-        guard isKnownCode || looksLikeCode(lines) else { return nil }
+        guard isKnownCode || linesLookLikeCode() else { return nil }
         return family(of: lines)
+    }
+
+    private static func isValidJSON(_ text: String, opening: Character) -> Bool {
+        let expectedClosing: Character = opening == "{" ? "}" : "]"
+        guard text.last(where: { !$0.isWhitespace }) == expectedClosing else { return false }
+        let valid: Bool? = text.utf8.withContiguousStorageIfAvailable { buffer in
+            guard let base = buffer.baseAddress else { return false }
+            let data = Data(
+                bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: buffer.count, deallocator: .none)
+            return (try? JSONSerialization.jsonObject(with: data)) != nil
+        }
+        if let valid { return valid }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil
     }
 
     /// 文字中要着色的部分，按先后排列，互不重叠。
     public static func tokens(in text: String, language: Language) -> [Token] {
-        var scanner = Scanner(bytes: Array(text.utf8), language: language)
-        scanner.scan()
+        let rawTokens: [Scanner.RawToken] =
+            text.utf8.withContiguousStorageIfAvailable { buffer in
+                var scanner = Scanner(bytes: buffer, language: language)
+                scanner.scan()
+                return scanner.tokens
+            }
+            ?? {
+                let copy = Array(text.utf8)
+                return copy.withUnsafeBufferPointer { buffer in
+                    var scanner = Scanner(bytes: buffer, language: language)
+                    scanner.scan()
+                    return scanner.tokens
+                }
+            }()
         // 偏移量依次递增，逐段前移索引，不必每次从头数
         let utf8 = text.utf8
         var index = utf8.startIndex
         var offset = 0
-        func advance(to target: Int) -> String.Index {
-            index = utf8.index(index, offsetBy: target - offset)
-            offset = target
-            return index
+        var result: [Token] = []
+        result.reserveCapacity(rawTokens.count)
+        for token in rawTokens {
+            let lowerDelta = token.range.lowerBound - offset
+            if lowerDelta > 0 {
+                index = utf8.index(index, offsetBy: lowerDelta)
+                offset = token.range.lowerBound
+            }
+            let lower = index
+            let upperDelta = token.range.upperBound - offset
+            if upperDelta > 0 {
+                index = utf8.index(index, offsetBy: upperDelta)
+                offset = token.range.upperBound
+            }
+            result.append(Token(kind: token.kind, range: lower..<index))
         }
-        return scanner.tokens.map { token in
-            let lower = advance(to: token.range.lowerBound)
-            return Token(kind: token.kind, range: lower..<advance(to: token.range.upperBound))
-        }
+        return result
     }
 
     // MARK: - 是不是代码
@@ -117,6 +157,9 @@ public enum CodeSyntax {
         "update", "delete", "create", "alter", "drop", "with", "swift", "python", "python3", "node", "go", "make",
     ]
 
+    private static let assignmentRegex = try! NSRegularExpression(
+        pattern: #"^[A-Za-z_$][\w.\[\]$]*\s*[-+*/]?=\s*[^=\s]"#)
+
     private static func hasStrongSignal(_ line: String) -> Bool {
         if let last = line.last, strongEndings.contains(last) { return true }
         if lineStarts.contains(where: line.hasPrefix) || operators.contains(where: line.contains) { return true }
@@ -127,8 +170,14 @@ public enum CodeSyntax {
             }
             if codeWords.contains(word), hasCodeSymbol(line) { return true }
         }
-        // 赋值：`name = 值`、`obj.prop = 值`
-        return line.range(of: #"^[A-Za-z_$][\w.\[\]$]*\s*[-+*/]?=\s*[^=\s]"#, options: .regularExpression) != nil
+        // 赋值：`name = 值`、`obj.prop = 值`（先做零分配首字节与 `=` 快速过滤，再执行预编译正则）
+        guard let firstByte = line.utf8.first,
+            (firstByte >= 0x41 && firstByte <= 0x5A) || (firstByte >= 0x61 && firstByte <= 0x7A)
+                || firstByte == UInt8(ascii: "_") || firstByte == UInt8(ascii: "$"),
+            line.utf8.contains(UInt8(ascii: "="))
+        else { return false }
+        let nsRange = NSRange(location: 0, length: line.utf16.count)
+        return assignmentRegex.firstMatch(in: line, range: nsRange) != nil
     }
 
     private static func hasCodeSymbol(_ line: String) -> Bool {
@@ -167,6 +216,10 @@ public enum CodeSyntax {
         return statement
     }
 
+    private static let pythonBlockStarters: Set<Substring> = [
+        "def", "class", "if", "elif", "else", "for", "while", "try", "except", "with",
+    ]
+
     /// 其余代码属于哪一类：看注释的写法和常见的开头。
     private static func family(of lines: [String]) -> Language {
         guard let first = lines.first else { return .cFamily }
@@ -183,10 +236,7 @@ public enum CodeSyntax {
                 c += 1
             }
             // Python 的代码块以冒号结尾
-            if line.hasSuffix(":"),
-                ["def", "class", "if", "elif", "else", "for", "while", "try", "except", "with"]
-                    .contains(word)
-            {
+            if line.hasSuffix(":"), pythonBlockStarters.contains(word) {
                 script += 1
             }
         }
@@ -232,6 +282,77 @@ public enum CodeSyntax {
     ]
 
     static let jsonKeywords: Set<String> = ["true", "false", "null"]
+
+    /// 按首字母分桶的只读 UTF-8 字节表，避免扫描每个标识符时分配 `String`。
+    fileprivate static let cFamilyKeywordTable = KeywordTable(cFamilyKeywords, caseInsensitive: false)
+    fileprivate static let scriptKeywordTable = KeywordTable(scriptKeywords, caseInsensitive: false)
+    fileprivate static let sqlKeywordTable = KeywordTable(sqlKeywords, caseInsensitive: true)
+}
+
+private struct KeywordTable: Sendable {
+    let minLength: Int
+    let maxLength: Int
+    let caseInsensitive: Bool
+    /// 26 个桶，按折叠后的首字母 `a...z` 索引。
+    let buckets: [[[UInt8]]]
+
+    init(_ words: Set<String>, caseInsensitive: Bool) {
+        self.caseInsensitive = caseInsensitive
+        var minLen = Int.max
+        var maxLen = 0
+        var buckets = Array(repeating: [[UInt8]](), count: 26)
+        for word in words {
+            let bytes = Array(word.utf8)
+            minLen = min(minLen, bytes.count)
+            maxLen = max(maxLen, bytes.count)
+            if let first = bytes.first {
+                let folded = (first >= 0x41 && first <= 0x5A) ? first &+ 0x20 : first
+                if folded >= 0x61 && folded <= 0x7A {
+                    buckets[Int(folded - 0x61)].append(bytes)
+                }
+            }
+        }
+        self.minLength = minLen
+        self.maxLength = maxLen
+        self.buckets = buckets
+    }
+
+    @inline(__always)
+    func contains(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> Bool {
+        let length = end - start
+        guard length >= minLength && length <= maxLength else { return false }
+        let first = bytes[start]
+        let foldedFirst = (first >= 0x41 && first <= 0x5A) ? first &+ 0x20 : first
+        guard foldedFirst >= 0x61 && foldedFirst <= 0x7A else { return false }
+        let bucket = buckets[Int(foldedFirst - 0x61)]
+        if caseInsensitive {
+            for word in bucket where word.count == length {
+                var matched = true
+                for offset in 0..<length {
+                    var b = bytes[start + offset]
+                    if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
+                    if b != word[offset] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return true }
+            }
+        } else {
+            for word in bucket where word.count == length {
+                if word[0] != first { continue }
+                var matched = true
+                for offset in 1..<length {
+                    if bytes[start + offset] != word[offset] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return true }
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - 扫描
@@ -243,26 +364,43 @@ private struct Scanner {
         let range: Range<Int>
     }
 
-    let bytes: [UInt8]
+    let bytes: UnsafeBufferPointer<UInt8>
     let language: CodeSyntax.Language
     var position = 0
     var tokens: [RawToken] = []
+    /// 非 SQL 语言中，已扫描并确认到某位置仍未闭合的引号（含 `\'` 触发的场景），避免 O(N²) 重复回扫。
+    private var failedDoubleQuoteEnd = -1
+    private var failedSingleQuoteEnd = -1
+    private var failedBacktickEnd = -1
 
-    init(bytes: [UInt8], language: CodeSyntax.Language) {
+    init(bytes: UnsafeBufferPointer<UInt8>, language: CodeSyntax.Language) {
         self.bytes = bytes
         self.language = language
+        tokens.reserveCapacity(min(bytes.count / 16, 4_096))
     }
 
+    @inline(__always)
     private func byte(at index: Int) -> UInt8? {
         index < bytes.count ? bytes[index] : nil
     }
 
-    private func starts(with text: String, at index: Int) -> Bool {
-        let pattern = Array(text.utf8)
-        guard index + pattern.count <= bytes.count else { return false }
-        return bytes[index..<index + pattern.count].elementsEqual(pattern)
+    @inline(__always)
+    private func matches(_ a: UInt8, _ b: UInt8, at index: Int) -> Bool {
+        index + 1 < bytes.count && bytes[index] == a && bytes[index + 1] == b
     }
 
+    @inline(__always)
+    private func matches(_ a: UInt8, _ b: UInt8, _ c: UInt8, at index: Int) -> Bool {
+        index + 2 < bytes.count && bytes[index] == a && bytes[index + 1] == b && bytes[index + 2] == c
+    }
+
+    @inline(__always)
+    private func matches(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8, at index: Int) -> Bool {
+        index + 3 < bytes.count && bytes[index] == a && bytes[index + 1] == b && bytes[index + 2] == c
+            && bytes[index + 3] == d
+    }
+
+    @inline(__always)
     private mutating func add(_ kind: CodeSyntax.TokenKind, from start: Int, to end: Int) {
         guard end > start else { return }
         tokens.append(RawToken(kind: kind, range: start..<end))
@@ -273,7 +411,8 @@ private struct Scanner {
             scanMarkup()
             return
         }
-        while position < bytes.count {
+        let count = bytes.count
+        while position < count {
             let start = position
             let current = bytes[position]
             if scanComment() || scanString() {
@@ -301,10 +440,10 @@ private struct Scanner {
         let start = position
         switch language {
         case .cFamily:
-            if starts(with: "//", at: start) {
+            if matches(UInt8(ascii: "/"), UInt8(ascii: "/"), at: start) {
                 skipLine()
-            } else if starts(with: "/*", at: start) {
-                skip(past: "*/", from: start + 2)
+            } else if matches(UInt8(ascii: "/"), UInt8(ascii: "*"), at: start) {
+                skip(past: UInt8(ascii: "*"), UInt8(ascii: "/"), from: start + 2)
             } else {
                 return false
             }
@@ -315,10 +454,10 @@ private struct Scanner {
             }
             skipLine()
         case .sql:
-            if starts(with: "--", at: start) {
+            if matches(UInt8(ascii: "-"), UInt8(ascii: "-"), at: start) {
                 skipLine()
-            } else if starts(with: "/*", at: start) {
-                skip(past: "*/", from: start + 2)
+            } else if matches(UInt8(ascii: "/"), UInt8(ascii: "*"), at: start) {
+                skip(past: UInt8(ascii: "*"), UInt8(ascii: "/"), from: start + 2)
             } else {
                 return false
             }
@@ -330,43 +469,74 @@ private struct Scanner {
     }
 
     private mutating func skipLine() {
-        while position < bytes.count, !Self.isNewline(bytes[position]) { position += 1 }
+        let count = bytes.count
+        while position < count, !Self.isNewline(bytes[position]) { position += 1 }
     }
 
-    /// 跳到 `end` 之后；没有结束时到文字末尾。
-    private mutating func skip(past end: String, from index: Int) {
+    /// 跳到两字节结束符之后；没有结束时到文字末尾。
+    private mutating func skip(past a: UInt8, _ b: UInt8, from index: Int) {
         var index = index
-        while index < bytes.count, !starts(with: end, at: index) { index += 1 }
-        position = min(index + end.utf8.count, bytes.count)
+        let count = bytes.count
+        while index + 1 < count {
+            if bytes[index] == a && bytes[index + 1] == b {
+                position = index + 2
+                return
+            }
+            index += 1
+        }
+        position = count
+    }
+
+    /// 跳到三字节结束符之后；没有结束时到文字末尾。
+    private mutating func skip(past a: UInt8, _ b: UInt8, _ c: UInt8, from index: Int) {
+        var index = index
+        let count = bytes.count
+        while index + 2 < count {
+            if bytes[index] == a && bytes[index + 1] == b && bytes[index + 2] == c {
+                position = index + 3
+                return
+            }
+            index += 1
+        }
+        position = count
     }
 
     // MARK: 字符串
 
+    @inline(__always)
+    private func isQuote(_ byte: UInt8) -> Bool {
+        switch language {
+        case .cFamily, .script, .sql:
+            byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") || byte == UInt8(ascii: "`")
+        case .json:
+            byte == UInt8(ascii: "\"")
+        case .markup:
+            false
+        }
+    }
+
     private mutating func scanString() -> Bool {
         let start = position
         let quote = bytes[start]
-        let quotes: [UInt8] =
-            switch language {
-            case .cFamily: [UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`")]
-            case .script: [UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`")]
-            case .sql: [UInt8(ascii: "'"), UInt8(ascii: "\""), UInt8(ascii: "`")]
-            case .json: [UInt8(ascii: "\"")]
-            case .markup: []
-            }
-        guard quotes.contains(quote) else { return false }
+        guard isQuote(quote) else { return false }
         // Swift、Python 的三引号字符串可以跨行
         if quote != UInt8(ascii: "`"), language == .cFamily || language == .script,
             byte(at: start + 1) == quote, byte(at: start + 2) == quote
         {
-            let triple = String(repeating: Character(Unicode.Scalar(quote)), count: 3)
-            skip(past: triple, from: start + 3)
+            skip(past: quote, quote, quote, from: start + 3)
             add(.string, from: start, to: position)
             return true
         }
+        if language != .sql {
+            if quote == UInt8(ascii: "\"") && start < failedDoubleQuoteEnd { return false }
+            if quote == UInt8(ascii: "'") && start < failedSingleQuoteEnd { return false }
+            if quote == UInt8(ascii: "`") && start < failedBacktickEnd { return false }
+        }
         // JavaScript 的模板字符串可以跨行；其他引号到行尾还没结束就不当作字符串（如 Rust 的 'a、英文的撇号）
         let isMultiline = quote == UInt8(ascii: "`") && language == .cFamily
+        let count = bytes.count
         var index = start + 1
-        while index < bytes.count {
+        while index < count {
             let current = bytes[index]
             if current == UInt8(ascii: "\\"), language != .sql {
                 index += 2
@@ -385,6 +555,16 @@ private struct Scanner {
             if Self.isNewline(current), !isMultiline { break }
             index += 1
         }
+        if language != .sql {
+            let failEnd = min(index, count)
+            if quote == UInt8(ascii: "\"") {
+                failedDoubleQuoteEnd = max(failedDoubleQuoteEnd, failEnd)
+            } else if quote == UInt8(ascii: "'") {
+                failedSingleQuoteEnd = max(failedSingleQuoteEnd, failEnd)
+            } else {
+                failedBacktickEnd = max(failedBacktickEnd, failEnd)
+            }
+        }
         return false
     }
 
@@ -400,8 +580,8 @@ private struct Scanner {
 
     private mutating func scanNumber() {
         if bytes[position] == UInt8(ascii: "0"), let prefix = byte(at: position + 1),
-            [UInt8(ascii: "x"), UInt8(ascii: "X"), UInt8(ascii: "b"), UInt8(ascii: "B"), UInt8(ascii: "o")].contains(
-                prefix)
+            prefix == UInt8(ascii: "x") || prefix == UInt8(ascii: "X") || prefix == UInt8(ascii: "b")
+                || prefix == UInt8(ascii: "B") || prefix == UInt8(ascii: "o")
         {
             position += 2
             while let current = byte(at: position), Self.isHexDigit(current) || current == UInt8(ascii: "_") {
@@ -433,7 +613,8 @@ private struct Scanner {
 
     private mutating func scanIdentifier() {
         position += 1
-        while let current = byte(at: position), Self.isIdentifierByte(current) { position += 1 }
+        let count = bytes.count
+        while position < count, Self.isIdentifierByte(bytes[position]) { position += 1 }
     }
 
     private func isKeyword(from start: Int, to end: Int) -> Bool {
@@ -442,13 +623,30 @@ private struct Scanner {
         if first == UInt8(ascii: "@") || first == UInt8(ascii: "#") { return end - start > 1 }
         // `obj.match`、`x.default` 是成员，不是关键字
         if start > 0, bytes[start - 1] == UInt8(ascii: ".") { return false }
-        let word = String(decoding: bytes[start..<end], as: UTF8.self)
         switch language {
-        case .cFamily: return CodeSyntax.cFamilyKeywords.contains(word)
-        case .script: return CodeSyntax.scriptKeywords.contains(word)
-        case .sql: return CodeSyntax.sqlKeywords.contains(word.lowercased())
-        case .json: return CodeSyntax.jsonKeywords.contains(word)
-        case .markup: return false
+        case .cFamily:
+            return CodeSyntax.cFamilyKeywordTable.contains(bytes, start: start, end: end)
+        case .script:
+            return CodeSyntax.scriptKeywordTable.contains(bytes, start: start, end: end)
+        case .sql:
+            return CodeSyntax.sqlKeywordTable.contains(bytes, start: start, end: end)
+        case .json:
+            let length = end - start
+            if length == 4 {
+                return
+                    (bytes[start] == UInt8(ascii: "t") && bytes[start + 1] == UInt8(ascii: "r")
+                    && bytes[start + 2] == UInt8(ascii: "u") && bytes[start + 3] == UInt8(ascii: "e"))
+                    || (bytes[start] == UInt8(ascii: "n") && bytes[start + 1] == UInt8(ascii: "u")
+                        && bytes[start + 2] == UInt8(ascii: "l") && bytes[start + 3] == UInt8(ascii: "l"))
+            }
+            if length == 5 {
+                return bytes[start] == UInt8(ascii: "f") && bytes[start + 1] == UInt8(ascii: "a")
+                    && bytes[start + 2] == UInt8(ascii: "l") && bytes[start + 3] == UInt8(ascii: "s")
+                    && bytes[start + 4] == UInt8(ascii: "e")
+            }
+            return false
+        case .markup:
+            return false
         }
     }
 
@@ -465,13 +663,15 @@ private struct Scanner {
     // MARK: HTML、XML
 
     private mutating func scanMarkup() {
-        while position < bytes.count {
-            if starts(with: "<!--", at: position) {
+        let count = bytes.count
+        while position < count {
+            if matches(UInt8(ascii: "<"), UInt8(ascii: "!"), UInt8(ascii: "-"), UInt8(ascii: "-"), at: position) {
                 let start = position
-                skip(past: "-->", from: position + 4)
+                skip(past: UInt8(ascii: "-"), UInt8(ascii: "-"), UInt8(ascii: ">"), from: position + 4)
                 add(.comment, from: start, to: position)
             } else if bytes[position] == UInt8(ascii: "<"), let next = byte(at: position + 1),
-                Self.isLetter(next) || [UInt8(ascii: "/"), UInt8(ascii: "!"), UInt8(ascii: "?")].contains(next)
+                Self.isLetter(next) || next == UInt8(ascii: "/") || next == UInt8(ascii: "!")
+                    || next == UInt8(ascii: "?")
             {
                 scanTag()
             } else {
@@ -486,13 +686,13 @@ private struct Scanner {
         position += 1
         // `</`、`<!`、`<?` 之后才是标签名；`<br/>` 中的斜杠属于结尾
         if let current = byte(at: position),
-            [UInt8(ascii: "/"), UInt8(ascii: "!"), UInt8(ascii: "?")].contains(current)
+            current == UInt8(ascii: "/") || current == UInt8(ascii: "!") || current == UInt8(ascii: "?")
         {
             position += 1
         }
         while let current = byte(at: position),
             Self.isIdentifierByte(current)
-                || [UInt8(ascii: ":"), UInt8(ascii: "-"), UInt8(ascii: ".")].contains(current)
+                || current == UInt8(ascii: ":") || current == UInt8(ascii: "-") || current == UInt8(ascii: ".")
         {
             position += 1
         }

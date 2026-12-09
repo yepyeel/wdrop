@@ -131,11 +131,12 @@ final class SheetController: NSObject, NSWindowDelegate {
     /// 以动画的目标状态为准：收起动画播放期间，面板仍然可见，但已经算作收起。拖出时暂时滑下去的 Sheet 仍算作打开。
     var isShown: Bool { model.isPresented || isTuckedForDrag }
 
-    /// SH-11：窗口保留以便快速唤出，卸载列表及视图内的图片。
+    /// SH-11：窗口保留以便快速唤出，卸载列表及视图内的图片与闲置撤销闭包。
     func releaseIdleContent() {
         guard !isShown else { return }
         quickLook.stopFollowingSelection()
         cards.suspend()
+        actions.undoAction = nil
         clickedItem = nil
         pendingDrag = nil
         // 隐藏窗口也提交 SwiftUI 的卸载，避免图片等到下次显示才释放。
@@ -202,6 +203,7 @@ final class SheetController: NSObject, NSWindowDelegate {
         if model.tab != tab { cards.filterSelection = .init() }
         model.resetForPresentation(opening: tab)
         cards.previews.resumeLoading()
+        collections.resumeMemberships()
         cards.resume()
         cards.selectFirst()
         // 在第一次布局之前决定，晃动唤出时看不到卡片一闪而过；收起动画被打断时，这里清掉上次留下的投放态
@@ -272,8 +274,10 @@ final class SheetController: NSObject, NSWindowDelegate {
         isTuckedForDrag = false
         presentationGeneration += 1
         let generation = presentationGeneration
-        // SH-09：记住这次的标签，下次弹出时打开它（设置为「上次使用的标签」时）
-        UserDefaults.standard.set(model.tab.rawValue, forKey: Preferences.Key.sheetLastTab)
+        // SH-09：记住这次的标签，仅在变化时写入 UserDefaults，避免每次收起触发全局设置重算与 Keychain 读取。
+        if UserDefaults.standard.string(forKey: Preferences.Key.sheetLastTab) != model.tab.rawValue {
+            UserDefaults.standard.set(model.tab.rawValue, forKey: Preferences.Key.sheetLastTab)
+        }
         model.cancelPendingSearchInput()
         quickLook.stopFollowingSelection()
         cards.collapseStack()
@@ -454,10 +458,6 @@ final class SheetController: NSObject, NSWindowDelegate {
         {
             return true
         }
-        let selected = cards.selectedItem
-        // PRD-01 §6.3：粘贴、复制、钉住、删除作用于多选的全部卡片，按选择的顺序
-        let selection = cards.selectedItems
-
         switch (event.keyCode, modifiers) {
         case (53, _):  // Esc（SH-06、D-24）：先关闭快速查看，再清空并收起搜索，最后收起 Sheet
             if quickLook.isShown && !quickLook.isMiniaturized {
@@ -487,6 +487,7 @@ final class SheetController: NSObject, NSWindowDelegate {
             return true
 
         case (36, []), (76, []), (36, .shift), (76, .shift):  // ↩ / ⇧↩（CB-21、CB-22、CB-25）
+            let selection = cards.selectedItems
             if !selection.isEmpty {
                 perform(.paste(selection, plainText: modifiers == .shift))
             }
@@ -495,8 +496,11 @@ final class SheetController: NSObject, NSWindowDelegate {
         case (51, .command):  // ⌘⌫：编辑搜索词，或删除选中的卡片（CB-34）
             if let editor {
                 editor.deleteToBeginningOfLine(nil)
-            } else if !selection.isEmpty {
-                perform(.delete(selection))
+            } else {
+                let selection = cards.selectedItems
+                if !selection.isEmpty {
+                    perform(.delete(selection))
+                }
             }
             return true
 
@@ -506,7 +510,7 @@ final class SheetController: NSObject, NSWindowDelegate {
                 quickLook.restoreMiniaturizedWindow()
             } else if quickLook.isShown {
                 quickLook.hide()
-            } else if let selected {
+            } else if let selected = cards.selectedItem {
                 perform(.quickLook(selected))
             }
             return true
@@ -532,19 +536,23 @@ final class SheetController: NSObject, NSWindowDelegate {
                 perform(.paste([item], plainText: false))
             }
         case "c":
+            let selection = cards.selectedItems
             if !selection.isEmpty { perform(.copy(selection)) }
         case "z":  // ⌘Z：焦点在卡片时撤销删除或钉住
             guard let undoAction = actions.undoAction else { return false }
             actions.undoAction = nil
             undoAction()
         case "p":  // ⌘P：钉住到库
+            let selection = cards.selectedItems
             if !selection.isEmpty { perform(.pin(selection)) }
         case "o":  // ⌘O：用默认 App 打开
-            if let selected { perform(.open(selected)) }
+            if let selected = cards.selectedItem { perform(.open(selected)) }
         case "r":  // ⌘R：在 Finder 中显示
-            if let selected { perform(.revealInFinder(selected)) }
+            if let selected = cards.selectedItem { perform(.revealInFinder(selected)) }
         case "e":  // ⌘E：修改内容和名称（ST-26），不能修改内容时重命名（ST-25）。多选和「最近删除」中不可用
-            if let selected, selection.count == 1, selected.deletedAt == nil { perform(.edit(selected)) }
+            if let selected = cards.selectedItem, cards.selectedIDs.count == 1, selected.deletedAt == nil {
+                perform(.edit(selected))
+            }
         default:
             return false
         }

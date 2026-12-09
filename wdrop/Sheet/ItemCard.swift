@@ -185,8 +185,14 @@ private struct CardHeader: View {
     let collection: ItemCollection?
     /// CB-15：内容打码时，头部名称统一打码，包括来源 App 和用户起的名称。
     let isMasked: Bool
-    @AppStorage(Preferences.Key.recentlyDeletedDays) private var recentlyDeletedDays = 30
     @Environment(\.colorScheme) private var colorScheme
+
+    private var relativeTimeRefreshInterval: TimeInterval {
+        let age = abs(Date.now.timeIntervalSince(item.createdAt))
+        if age < 3_600 { return 30 }
+        if age < 86_400 { return 300 }
+        return 3_600
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -194,7 +200,7 @@ private struct CardHeader: View {
                 nameText
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
-                TimelineView(.periodic(from: .now, by: 30)) { _ in
+                TimelineView(.periodic(from: .now, by: relativeTimeRefreshInterval)) { _ in
                     Text(item.createdAt, format: .relative(presentation: .named))
                         .font(.system(size: 10.5))
                         .foregroundStyle(timeStyle)
@@ -226,9 +232,7 @@ private struct CardHeader: View {
                 }
                 // U-03、ST-23：「最近删除」条目均来自库（无来源 App 图标），在头部右侧展示剩余天数，保留底部完整分类与元信息。
                 if let deletedAt = item.deletedAt {
-                    RecentlyDeletedBadge(
-                        deletedAt: deletedAt, retentionDays: max(1, recentlyDeletedDays),
-                        onColoredSurface: collection != nil)
+                    RecentlyDeletedBadge(deletedAt: deletedAt, onColoredSurface: collection != nil)
                 }
                 // SH-22、U-03：存储方式角标只显示在文件类条目上；剪切为唯一一份，强化辨识度。
                 if item.isFile {
@@ -526,12 +530,12 @@ private struct CategoryChip: View {
 /// U-03、ST-23：「最近删除」卡片的剩余保留天数标签；不足 3 天时用橙色提醒。
 private struct RecentlyDeletedBadge: View {
     let deletedAt: Date
-    let retentionDays: Int
     var onColoredSurface = false
+    @AppStorage(Preferences.Key.recentlyDeletedDays) private var recentlyDeletedDays = 30
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3_600)) { context in
-            let expiresAt = deletedAt.addingTimeInterval(TimeInterval(retentionDays) * 86_400)
+            let expiresAt = deletedAt.addingTimeInterval(TimeInterval(max(1, recentlyDeletedDays)) * 86_400)
             let remaining = expiresAt.timeIntervalSince(context.date)
             let days = max(0, Int(ceil(remaining / 86_400)))
             let isUrgent = days <= 3

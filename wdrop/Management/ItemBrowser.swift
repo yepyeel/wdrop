@@ -52,8 +52,8 @@ struct ItemBrowser: View {
             guard let request = model.request else { return }
             await model.observe(request)
         }
-        .task(id: model.request) {
-            guard let request = model.request else { return }
+        .task(id: model.facetsRequest) {
+            guard let request = model.facetsRequest else { return }
             await model.observeFacets(request)
         }
     }
@@ -226,10 +226,7 @@ private struct ManagementFilterMenu: View {
     }
 
     fileprivate static func menuIcon(for bundleID: String, previews: PreviewLoader) -> NSImage? {
-        guard bundleID != Item.otherDeviceSource, let icon = previews.appIcon(for: bundleID) else { return nil }
-        let small = icon.copy() as? NSImage
-        small?.size = NSSize(width: 16, height: 16)
-        return small
+        previews.menuAppIcon(for: bundleID)
     }
 }
 
@@ -703,7 +700,11 @@ private struct ItemInspectorDetail: View {
                 return
             }
             let targetID = row.id
-            let full = model.fullItem(id: targetID) ?? row.item
+            let database = model.database
+            let full =
+                await Task.detached(priority: .userInitiated) {
+                    try? database.item(id: targetID)
+                }.value ?? row.item
             guard !Task.isCancelled, !model.isContentReleased, model.primarySelectedRow?.id == targetID else { return }
             loadedItem = full
             if full.isFile || full.kind == .image {

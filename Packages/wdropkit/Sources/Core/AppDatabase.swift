@@ -16,14 +16,29 @@ public struct AppDatabase: Sendable {
 
     /// 打开磁盘上的数据库文件，不存在时创建。传入 `backups` 时迁移前先备份到这里（UP-07）。
     public static func open(at url: URL, backups: URL? = nil) throws -> AppDatabase {
-        let pool = try DatabasePool(path: url.path(percentEncoded: false))
+        var configuration = Configuration()
+        configuration.maximumReaderCount = 4
+        configuration.prepareDatabase { db in
+            // 临时排序树和 CTE 留在内存中，避免高频筛选/排序触发临时文件磁盘 I/O。
+            try db.execute(sql: "PRAGMA temp_store = MEMORY")
+        }
+        let pool = try DatabasePool(path: url.path(percentEncoded: false), configuration: configuration)
         // UP-06：GRDB 只是跳过不认识的迁移，旧版本的代码会直接读写新的表结构，所以这里拒绝打开
         guard try !pool.read(migrator.hasBeenSuperseded) else { throw NewerVersionError() }
         if let backups {
             try backUpBeforeMigrating(pool, migrator: migrator, to: backups)
             pruneBackups(in: backups)
         }
-        return try AppDatabase(pool)
+        let database = try AppDatabase(pool)
+        try? pool.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA optimize")
+        }
+        return database
+    }
+
+    /// D-97：界面闲置时异步释放 SQLite 读连接及各连接的页缓存与语句缓存，不阻塞主线程与后台写入。
+    public func releaseIdleMemory() {
+        (writer as? DatabasePool)?.releaseMemoryEventually()
     }
 
     #if DEBUG
@@ -164,6 +179,13 @@ public struct AppDatabase: Sendable {
         migrator.registerMigration("v18") { db in
             try migrateSessionAgentRecords(db)
         }
+        // 性能优化（不改变任何业务表字段）：
+        // 1. FTS5 更新触发器增加 NULL 安全的字节变化守卫，元数据更新不再触发无效分词；
+        // 2. 物化每个条目的 representation 字节数（itemRepSize），消除列表大小与剪贴板容量清理的相关子查询；
+        // 3. 为高频查询（blobHash、活动/最近删除列表与侧边栏计数、后台提取/链接队列、侧边栏分类、集合归属、表示查询）补齐经查询计划验证的覆盖/部分索引。
+        migrator.registerMigration("v19") { db in
+            try optimizePerformanceSchema(db)
+        }
         return migrator
     }
 
@@ -287,6 +309,78 @@ public struct AppDatabase: Sendable {
                 INSERT INTO item_fts(item_fts) VALUES ('rebuild');
                 """)
     }
+
+    /// v19：补充性能优化所需的触发器守卫、物化大小表与经查询计划验证的高频部分/覆盖索引。
+    private static func optimizePerformanceSchema(_ db: Database) throws {
+        try db.execute(
+            sql: """
+                DROP TRIGGER item_fts_after_update;
+                CREATE TRIGGER item_fts_after_update
+                AFTER UPDATE OF title, searchText, sourceAppName, recognizedText ON item
+                WHEN CAST(OLD.title AS BLOB) IS NOT CAST(NEW.title AS BLOB)
+                    OR CAST(OLD.searchText AS BLOB) IS NOT CAST(NEW.searchText AS BLOB)
+                    OR CAST(OLD.sourceAppName AS BLOB) IS NOT CAST(NEW.sourceAppName AS BLOB)
+                    OR CAST(OLD.recognizedText AS BLOB) IS NOT CAST(NEW.recognizedText AS BLOB)
+                BEGIN
+                    INSERT INTO item_fts(item_fts, rowid, title, searchText, sourceAppName, recognizedText)
+                    VALUES ('delete', old.rowID, old.title, old.searchText, old.sourceAppName, old.recognizedText);
+                    INSERT INTO item_fts(rowid, title, searchText, sourceAppName, recognizedText)
+                    VALUES (new.rowID, new.title, new.searchText, new.sourceAppName, new.recognizedText);
+                END;
+
+                CREATE TABLE itemRepSize (
+                    itemRowID INTEGER PRIMARY KEY NOT NULL REFERENCES item(rowID) ON DELETE CASCADE,
+                    totalBytes INTEGER NOT NULL DEFAULT 0
+                ) WITHOUT ROWID;
+                INSERT INTO itemRepSize (itemRowID, totalBytes)
+                SELECT itemRowID, SUM(length(data)) FROM representation GROUP BY itemRowID;
+                CREATE TRIGGER representation_size_after_insert AFTER INSERT ON representation BEGIN
+                    INSERT INTO itemRepSize (itemRowID, totalBytes) VALUES (new.itemRowID, length(new.data))
+                    ON CONFLICT(itemRowID) DO UPDATE SET totalBytes = totalBytes + excluded.totalBytes;
+                END;
+                CREATE TRIGGER representation_size_after_delete AFTER DELETE ON representation BEGIN
+                    UPDATE itemRepSize SET totalBytes = totalBytes - length(old.data) WHERE itemRowID = old.itemRowID;
+                    DELETE FROM itemRepSize WHERE itemRowID = old.itemRowID AND totalBytes <= 0;
+                END;
+                CREATE TRIGGER representation_size_after_update AFTER UPDATE OF data, itemRowID ON representation BEGIN
+                    UPDATE itemRepSize SET totalBytes = totalBytes - length(old.data) WHERE itemRowID = old.itemRowID;
+                    DELETE FROM itemRepSize WHERE itemRowID = old.itemRowID AND totalBytes <= 0;
+                    INSERT INTO itemRepSize (itemRowID, totalBytes) VALUES (new.itemRowID, length(new.data))
+                    ON CONFLICT(itemRowID) DO UPDATE SET totalBytes = totalBytes + excluded.totalBytes;
+                END;
+
+                CREATE INDEX item_on_blobHash ON item(blobHash) WHERE blobHash IS NOT NULL;
+                CREATE INDEX item_on_active_zone_createdAt
+                    ON item(parentRowID, zone, deletedAt, createdAt DESC, rowID DESC)
+                    WHERE parentRowID IS NULL AND deletedAt IS NULL;
+                CREATE INDEX item_on_recentlyDeleted
+                    ON item(parentRowID, zone, deletedAt DESC, rowID DESC)
+                    WHERE parentRowID IS NULL AND deletedAt IS NOT NULL;
+                CREATE INDEX item_on_pendingExtraction
+                    ON item(deletedAt, isStack, createdAt DESC)
+                    WHERE extractedAt IS NULL AND deletedAt IS NULL;
+                CREATE INDEX item_on_pendingLink
+                    ON item(kind, isSensitive, createdAt DESC, rowID DESC)
+                    WHERE linkFetchedAt IS NULL AND deletedAt IS NULL;
+                CREATE INDEX item_on_category_active
+                    ON item(zone, isStack, parentRowID, deletedAt, category)
+                    WHERE parentRowID IS NULL AND deletedAt IS NULL AND category IS NOT NULL;
+                CREATE INDEX item_on_active_stack
+                    ON item(isStack, zone, parentRowID, deletedAt, category)
+                    WHERE isStack = 1 AND parentRowID IS NULL AND deletedAt IS NULL;
+                CREATE INDEX item_on_categorySource
+                    ON item(categorySource, createdAt DESC, rowID DESC)
+                    WHERE categorySource IS NOT NULL;
+                CREATE INDEX item_on_classificationRequest ON item(zone) WHERE classificationRequest IS NOT NULL;
+                CREATE INDEX item_on_child_facets
+                    ON item(parentRowID, deletedAt, kind, category)
+                    WHERE parentRowID IS NOT NULL;
+                CREATE INDEX representation_on_itemRowID_type
+                    ON representation(itemRowID, type, itemIndex, position);
+                CREATE INDEX collectionItem_on_itemRowID_addedAt
+                    ON collectionItem(itemRowID, addedAt DESC, collectionRowID DESC);
+                """)
+    }
 }
 
 // MARK: - 条目
@@ -353,7 +447,7 @@ extension AppDatabase {
 
     /// 某个区域中没有删除的条目，最新的在前；数据库变化时给出新的结果（Sheet 卡片区用）。
     public func observeItems(in zone: Zone, limit: Int) -> AsyncValueObservation<[Item]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Item.all().visible(in: zone).limit(limit).fetchAll(db)
         }
         .removeDuplicates()
@@ -362,7 +456,7 @@ extension AppDatabase {
 
     /// 「最近删除」中的条目；数据库变化时给出新的结果。
     public func observeRecentlyDeletedItems(limit: Int) -> AsyncValueObservation<[Item]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Item.all().recentlyDeleted().limit(limit).fetchAll(db)
         }
         .removeDuplicates()
@@ -377,7 +471,9 @@ extension AppDatabase {
     /// PRD-02 §9：存储方式转换时，整堆的文件和父条目在同一事务中更新。
     public func update(_ items: [Item]) throws {
         try writer.write { db in
-            for item in items { try item.update(db) }
+            for item in items {
+                try item.update(db)
+            }
         }
     }
 
@@ -394,10 +490,12 @@ extension AppDatabase {
                 throw RecordError.recordNotFound(
                     databaseTableName: Item.databaseTableName, key: ["id": converted.id.databaseValue])
             }
+            var columns = ["storage", "blobHash", "byteSize", "originalPath", "bookmark", "health"]
             // D-90：堆中的文件跟着堆，单独转换的成员（父条目不在这一批中）自己进入库
             if zone == .library, current.zone != .library, current.parentRowID.map({ !rowIDs.contains($0) }) ?? true {
                 current.addedAt = current.addedAt ?? current.createdAt
                 current.createdAt = date
+                columns.append(contentsOf: ["addedAt", "createdAt"])
             }
             current.storage = converted.storage
             current.blobHash = converted.blobHash
@@ -405,8 +503,11 @@ extension AppDatabase {
             current.originalPath = converted.originalPath
             current.bookmark = converted.bookmark
             current.health = converted.health
-            if let zone { current.zone = zone }
-            try current.update(db)
+            if let zone {
+                current.zone = zone
+                columns.append("zone")
+            }
+            try current.update(db, columns: columns)
         }
         try Self.detachIncompatibleMembers(items.map(\.id), in: db)
     }
@@ -439,7 +540,7 @@ extension AppDatabase {
 
     /// SH-12：独立快速查看只观察当前条目，不为了保持预览而保留整份卡片列表。
     public func observeItem(id: Item.ID) -> AsyncValueObservation<Item?> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Item.filter(Item.Columns.id == id).fetchOne(db)
         }
         .removeDuplicates()
@@ -450,7 +551,7 @@ extension AppDatabase {
     public func observeSearchTextCharacterCount(of item: Item) -> AsyncValueObservation<Int?> {
         let id = item.id
         let rowID = item.rowID
-        return ValueObservation.tracking { db in
+        return ValueObservation.trackingConstantRegion { db in
             let text = Item.select(Item.Columns.searchText, as: String.self)
                 .filter(Item.Columns.id == id)
             // 按主键限制观察范围，同时核对稳定 ID，防止整数主键被其他条目复用。
@@ -470,27 +571,79 @@ extension AppDatabase {
         }
     }
 
+    /// SH-20：文件堆卡片预览只需成员数量与首个文件，无需把整个堆的全部成员完整解码到内存。
+    public func stackPreviewInfo(of stackID: Item.ID) throws -> (count: Int, firstFile: Item)? {
+        try writer.read { db in
+            guard
+                let parentRowID = try Int64.fetchOne(
+                    db, sql: "SELECT rowID FROM item WHERE id = ? AND isStack = 1", arguments: [stackID])
+            else { return nil }
+            let count = try Item.filter(Item.Columns.parentRowID == parentRowID).fetchCount(db)
+            guard count > 0,
+                let first = try Item.filter(Item.Columns.parentRowID == parentRowID)
+                    .order(Item.Columns.rowID).fetchOne(db)
+            else { return nil }
+            return (count, first)
+        }
+    }
+
     /// 记录一次使用（粘贴、复制）：更新最后使用时间和次数（ST-11）。`movesToFront` 为 true 时同时把条目移到最前（CB-24）。
     public func markUsed(_ id: Item.ID, at date: Date = .now, movesToFront: Bool) throws {
+        try markUsed([(id, date)], movesToFront: movesToFront)
+    }
+
+    /// CB-24、CB-25：多选粘贴/复制在单个写事务中批量更新使用时间与次数，只改元数据列，不触发全文索引重建。
+    public func markUsed(_ entries: [(id: Item.ID, date: Date)], movesToFront: Bool) throws {
+        guard !entries.isEmpty else { return }
         try writer.write { db in
-            guard var item = try Item.filter(Item.Columns.id == id).fetchOne(db) else { return }
-            item.lastUsedAt = date
-            item.useCount += 1
-            if movesToFront {
-                // D-46：移到最前不是新放进来，关闭分类期间的条目不能因为粘贴一次就自动发送
-                item.addedAt = item.addedAt ?? item.createdAt
-                item.createdAt = date
-            }
-            try item.update(db)
-            // ST-11、ST-13：使用展开后的子文件也算使用了它所在的堆，不能被闲置清理误删。
-            if let rowID = item.parentRowID, var parent = try Item.fetchOne(db, key: rowID) {
-                parent.lastUsedAt = max(parent.lastUsedAt, date)
-                parent.useCount += 1
+            for (id, date) in entries {
+                guard
+                    let row = try Row.fetchOne(
+                        db,
+                        sql: "SELECT rowID, parentRowID, createdAt, addedAt FROM item WHERE id = ?",
+                        arguments: [id])
+                else { continue }
+                let rowID: Int64 = row["rowID"]
+                let parentRowID: Int64? = row["parentRowID"]
+                let createdAt: Date = row["createdAt"]
+                let addedAt: Date? = row["addedAt"]
                 if movesToFront {
-                    parent.addedAt = parent.addedAt ?? parent.createdAt
-                    parent.createdAt = date
+                    // D-46：移到最前不是新放进来，关闭分类期间的条目不能因为粘贴一次就自动发送
+                    try db.execute(
+                        sql: """
+                            UPDATE item SET lastUsedAt = ?, useCount = useCount + 1, addedAt = ?, createdAt = ?
+                            WHERE rowID = ?
+                            """,
+                        arguments: [date, addedAt ?? createdAt, date, rowID])
+                } else {
+                    try db.execute(
+                        sql: "UPDATE item SET lastUsedAt = ?, useCount = useCount + 1 WHERE rowID = ?",
+                        arguments: [date, rowID])
                 }
-                try parent.update(db)
+                // ST-11、ST-13：使用展开后的子文件也算使用了它所在的堆，不能被闲置清理误删。
+                if let parentRowID,
+                    let parent = try Row.fetchOne(
+                        db,
+                        sql: "SELECT createdAt, addedAt, lastUsedAt FROM item WHERE rowID = ?",
+                        arguments: [parentRowID])
+                {
+                    let parentLastUsedAt: Date = parent["lastUsedAt"]
+                    let newParentLastUsedAt = max(parentLastUsedAt, date)
+                    if movesToFront {
+                        let parentCreatedAt: Date = parent["createdAt"]
+                        let parentAddedAt: Date? = parent["addedAt"]
+                        try db.execute(
+                            sql: """
+                                UPDATE item SET lastUsedAt = ?, useCount = useCount + 1, addedAt = ?, createdAt = ?
+                                WHERE rowID = ?
+                                """,
+                            arguments: [newParentLastUsedAt, parentAddedAt ?? parentCreatedAt, date, parentRowID])
+                    } else {
+                        try db.execute(
+                            sql: "UPDATE item SET lastUsedAt = ?, useCount = useCount + 1 WHERE rowID = ?",
+                            arguments: [newParentLastUsedAt, parentRowID])
+                    }
+                }
             }
         }
     }
@@ -500,7 +653,9 @@ extension AppDatabase {
         try writer.write { db in
             _ = try Item.filter(Item.Columns.id == id).updateAll(
                 db, Item.Columns.title.set(to: title), Item.Columns.isRenamed.set(to: isRenamed))
-            if let parent = try Item.filter(Item.Columns.id == id).fetchOne(db)?.parentRowID {
+            if let parent = try Row.fetchOne(
+                db, sql: "SELECT parentRowID FROM item WHERE id = ?", arguments: [id])?["parentRowID"] as Int64?
+            {
                 try Self.refreshStacks([parent], in: db)
             }
         }
@@ -525,7 +680,12 @@ extension AppDatabase {
             item.isSensitive = item.sensitivityOverride ?? source.isSensitive
             // 链接改了之后，原来的网页标题不再适用
             item.linkFetchedAt = source.linkFetchedAt
-            try item.update(db)
+            try item.update(
+                db,
+                columns: [
+                    "kind", "title", "isRenamed", "searchText", "contentHash", "isPreviewOnly", "isSensitive",
+                    "linkFetchedAt",
+                ])
             try Representation.filter(Representation.Columns.itemRowID == rowID).deleteAll(db)
             for representation in Representation.make(representations, itemRowID: rowID) {
                 try representation.insert(db)

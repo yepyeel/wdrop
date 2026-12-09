@@ -41,6 +41,7 @@ enum PreviewMemoryBudgetTests {
             try await previewScheduling(fixture)
         }
         await reopenSameImage(fixture)
+        try await diskThumbnailCacheReconciliationAndRace(fixture)
         print("PASS: \(checks) preview memory budget checks")
     }
 
@@ -335,6 +336,96 @@ enum PreviewMemoryBudgetTests {
         }
         printTimings("same image reopen", reopenTimes)
         printTimings("large cache hit", hitTimes)
+    }
+
+    /// P0-1 / P1-1 / P2-6：磁盘缩略图缓存对账清理、写盘与删除/标敏感竞态保护以及损坏文件容错。
+    private static func diskThumbnailCacheReconciliationAndRace(_ fixture: Fixture) async throws {
+        let root = URL.temporaryDirectory.appending(path: "wdrop-disk-thumb-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(root: root)
+        try paths.createDirectories()
+        let database = try AppDatabase.inMemory()
+        let library = Library(database: database, store: ContentStore(paths: paths))
+        let loader = PreviewLoader(library: library)
+
+        func makeTestPNG(seed: UInt8) -> Data {
+            let side = 256
+            let bmp = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4,
+                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            memset(bmp.bitmapData!, Int32(seed), bmp.bytesPerRow * side)
+            return bmp.representation(using: .png, properties: [:])!
+        }
+
+        let png = makeTestPNG(seed: 70)
+        let hash1 = ContentFingerprint.hash([.init(itemIndex: 0, type: "public.png", data: png)])
+        var item1 = Item(zone: .clipboard, kind: .image, title: "Clip 1", createdAt: .now.addingTimeInterval(-3_600))
+        item1.contentHash = hash1
+        item1 = try database.saveClipboardItem(
+            item1, representations: [.init(itemIndex: 0, type: "public.png", data: png)])
+
+        let png2 = makeTestPNG(seed: 140)
+        let hash2 = ContentFingerprint.hash([.init(itemIndex: 0, type: "public.png", data: png2)])
+        var item2 = Item(zone: .clipboard, kind: .image, title: "Clip 2", createdAt: .now)
+        item2.contentHash = hash2
+        item2 = try database.saveClipboardItem(
+            item2, representations: [.init(itemIndex: 0, type: "public.png", data: png2)])
+
+        guard let key1 = DiskThumbnailCache.key(for: item1, maximumPixelSize: PreviewLoader.thumbnailPixelSize),
+            let key2 = DiskThumbnailCache.key(for: item2, maximumPixelSize: PreviewLoader.thumbnailPixelSize)
+        else {
+            expect(false, "有效图片应生成磁盘缩略图缓存键")
+            return
+        }
+        let decoded1 = await loader.image(for: item1)
+        let decoded2 = await loader.image(for: item2)
+        expect(decoded1 != nil && decoded2 != nil, "磁盘缩略图测试条目正常解码")
+        guard let cg1 = decoded1?.image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            let cg2 = decoded2?.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else {
+            expect(false, "解码结果应包含有效 CGImage")
+            return
+        }
+        await DiskThumbnailCache.shared.store(
+            itemID: item1.id, key: key1, image: cg1, pixelSize: decoded1?.pixelSize,
+            in: paths.thumbnails, database: database)
+        await DiskThumbnailCache.shared.store(
+            itemID: item2.id, key: key2, image: cg2, pixelSize: decoded2?.pixelSize,
+            in: paths.thumbnails, database: database)
+
+        let file1 = paths.thumbnails.appending(path: key1.filename)
+        let file2 = paths.thumbnails.appending(path: key2.filename)
+        expect(FileManager.default.fileExists(atPath: file1.path), "有效图片写入磁盘缩略图")
+        expect(FileManager.default.fileExists(atPath: file2.path), "第二张有效图片写入磁盘缩略图")
+        let perms = (try? FileManager.default.attributesOfItem(atPath: file1.path)[.posixPermissions] as? Int) ?? 0
+        expect(perms == 0o600, "磁盘缩略图文件权限为 0600")
+        let hit1 = DiskThumbnailCache.load(named: key1.filename, in: paths.thumbnails)
+        expect(hit1?.0.width == cg1.width && hit1?.0.height == cg1.height, "磁盘缩略图无损读回尺寸一致")
+
+        // 模拟崩溃遗留 .tmp 文件和自动保留策略过期清理（P0-1）。
+        let strayTemp = paths.thumbnails.appending(path: ".orphan.tmp")
+        try Data("partial".utf8).write(to: strayTemp)
+        _ = try database.trimClipboardHistory(olderThan: .now.addingTimeInterval(-1_800), keepingAtMost: 100)
+        await PreviewLoader.reconcileDiskThumbnails(in: paths, database: database)
+        expect(!FileManager.default.fileExists(atPath: file1.path), "自动保留期清理后对账移除过期图片缩略图")
+        expect(!FileManager.default.fileExists(atPath: strayTemp.path), "对账一并清理遗留 .tmp 文件")
+        expect(FileManager.default.fileExists(atPath: file2.path), "未过期的有效图片缩略图仍保留")
+
+        // 标记为敏感后对账移除，且迟到的 store 不会写出孤儿文件（P1-1）。
+        _ = try database.setSensitive(true, for: [item2.id])
+        await PreviewLoader.reconcileDiskThumbnails(in: paths, database: database)
+        expect(!FileManager.default.fileExists(atPath: file2.path), "标记敏感后对账移除磁盘缩略图")
+        await DiskThumbnailCache.shared.store(
+            itemID: item2.id, key: key2, image: cg2, pixelSize: decoded2?.pixelSize,
+            in: paths.thumbnails, database: database)
+        expect(!FileManager.default.fileExists(atPath: file2.path), "敏感条目的迟到写盘任务不会写出孤儿缩略图")
+
+        // 损坏文件安全返回 nil。
+        let corrupt = paths.thumbnails.appending(path: "corrupt-480.wthumb")
+        try Data(repeating: 0xFF, count: 64).write(to: corrupt)
+        expect(DiskThumbnailCache.load(named: "corrupt-480.wthumb", in: paths.thumbnails) == nil, "损坏的缩略图文件安全返回 nil")
+        await PreviewLoader.reconcileDiskThumbnails(in: paths, database: database)
+        expect(!FileManager.default.fileExists(atPath: corrupt.path), "未知孤儿缩略图在对账时被清理")
     }
 
     /// SH-12：可缩放预览即使申请 4K，方图也按像素面积限额，不解码整张原图。

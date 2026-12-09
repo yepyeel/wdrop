@@ -155,10 +155,21 @@ extension SheetController: ItemActions.Host {
     /// `date` 是按下回车的时刻：写入时已经过了收起动画的时间，这期间复制的新内容仍然要排在前面。
     private func recordUse(of items: [Item], at date: Date) throws {
         let movesToFront = UserDefaults.standard.bool(forKey: Preferences.Key.clipboardMovesPastedToFront)
+        var moveEntries: [(id: Item.ID, date: Date)] = []
+        var touchEntries: [(id: Item.ID, date: Date)] = []
         for (offset, item) in items.enumerated() {
-            try database.markUsed(
-                item.id, at: date.addingTimeInterval(-Double(offset) / 1_000),
-                movesToFront: movesToFront && item.zone == .clipboard && item.deletedAt == nil)
+            let entry = (id: item.id, date: date.addingTimeInterval(-Double(offset) / 1_000))
+            if movesToFront && item.zone == .clipboard && item.deletedAt == nil {
+                moveEntries.append(entry)
+            } else {
+                touchEntries.append(entry)
+            }
+        }
+        if !moveEntries.isEmpty {
+            try database.markUsed(moveEntries, movesToFront: true)
+        }
+        if !touchEntries.isEmpty {
+            try database.markUsed(touchEntries, movesToFront: false)
         }
     }
 }

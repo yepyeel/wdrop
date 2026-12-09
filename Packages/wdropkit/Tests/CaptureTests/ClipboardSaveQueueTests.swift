@@ -351,6 +351,87 @@ struct ClipboardSaveQueueTests {
         #expect(try database.items(in: .clipboard).count == 1, "孤儿 receipt 已在完整恢复对账后清除")
     }
 
+    /// CB-17：队首出队但尚未触发数组压缩前，必须立即清空已出队槽位对 `ClipboardEntry` 的强引用，避免内存超预算。
+    @Test func dequeuedSlotsReleasePayloadsBeforeCompaction() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        final class StepGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var saveCount = 0
+            private var secondStarted: CheckedContinuation<Void, Never>?
+            private var secondGate: CheckedContinuation<Void, Never>?
+            private var didStartSecond = false
+            private var released = false
+
+            func save(_ entry: ClipboardEntry, _ wasSpilled: Bool) async throws {
+                let count: Int = lock.withLock {
+                    saveCount += 1
+                    return saveCount
+                }
+                guard count == 2 else { return }
+                lock.withLock {
+                    didStartSecond = true
+                    secondStarted?.resume()
+                    secondStarted = nil
+                }
+                let shouldWait: Bool = lock.withLock { !released }
+                if shouldWait {
+                    await withCheckedContinuation { continuation in
+                        lock.withLock {
+                            if released {
+                                continuation.resume()
+                            } else {
+                                secondGate = continuation
+                            }
+                        }
+                    }
+                }
+            }
+
+            func waitForSecondSave() async {
+                let already: Bool = lock.withLock { didStartSecond }
+                if already { return }
+                await withCheckedContinuation { continuation in
+                    lock.withLock {
+                        if didStartSecond {
+                            continuation.resume()
+                        } else {
+                            secondStarted = continuation
+                        }
+                    }
+                }
+            }
+
+            func releaseSecondSave() {
+                lock.withLock {
+                    released = true
+                    secondGate?.resume()
+                    secondGate = nil
+                }
+            }
+        }
+
+        let gate = StepGate()
+        let queue = ClipboardSaveQueue(
+            directory: root, memoryBudget: 64 * Self.mib, policy: ClipboardPolicy(),
+            save: { entry, wasSpilled in try await gate.save(entry, wasSpilled) })
+        await queue.recover()
+        // 第 1 条立即完成并逻辑出队（pendingHead = 1，远低于 64 压缩阈值），第 2 条卡住以便观察。
+        await queue.append(Self.entry(0, bytes: 10 * Self.mib))
+        await queue.append(Self.entry(1, bytes: 10 * Self.mib))
+        await queue.append(Self.entry(2, bytes: 10 * Self.mib))
+        await gate.waitForSecondSave()
+
+        // 第 1 条已出队，内存中仅应保留剩余 2 条未出队的槽位。
+        #expect(queue.metrics.pendingCount == 2)
+        #expect(queue.retainedEntryCountForTesting == 2)
+
+        gate.releaseSecondSave()
+        await queue.waitUntilSettled()
+        #expect(queue.metrics.pendingCount == 0)
+        #expect(queue.retainedEntryCountForTesting == 0)
+    }
+
     /// 恢复期间的首次 trim 可能早于最后一条保存；队列排空后必须再执行保留条数和总大小规则。
     @Test func recorderTrimsFinalRecoveredBatch() async throws {
         let root = temporaryDirectory()

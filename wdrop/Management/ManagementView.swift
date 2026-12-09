@@ -1,6 +1,7 @@
 import Capture
 import Core
 import Search
+import Storage
 import SwiftUI
 
 /// 管理窗口的内容（PRD-01 §9）：内容管理和设置各有自己的侧边栏，共用一个窗口（D-61）。
@@ -103,7 +104,13 @@ private struct SettingsDetail: View {
         switch page {
         case .general: GeneralSettingsView(updates: updates, statusItem: statusItem)
         case .sheet: SheetSettingsView()
-        case .clipboard: ClipboardSettingsView(database: model.database, recorder: recorder)
+        case .clipboard:
+            ClipboardSettingsView(database: model.database, recorder: recorder) {
+                [paths = model.library.store.paths, database = model.database] in
+                Task.detached(priority: .utility) {
+                    await PreviewLoader.reconcileDiskThumbnails(in: paths, database: database)
+                }
+            }
         case .shelfAndLibrary: StorageSettingsView { model.section = .settings(.storage) }
         case .storage: StorageView(model: model)
         case .privacy: PrivacySettingsView(onOpenAccessibilityGuide: onOpenAccessibilityGuide)

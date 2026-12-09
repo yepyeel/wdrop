@@ -14,7 +14,7 @@ public final class DragShakeMonitor {
 
     private var detector: ShakeDetector
     private let dragPasteboard = NSPasteboard(name: .drag)
-    private var monitors: [Any] = []
+    private var monitor: Any?
     /// 按下鼠标时拖拽剪贴板的 `changeCount`，之后变化了才算开始系统拖拽。
     private var baselineChangeCount: Int?
     private var isDragging = false
@@ -29,30 +29,33 @@ public final class DragShakeMonitor {
         detector = ShakeDetector(configuration: configuration)
     }
 
-    public var isRunning: Bool { !monitors.isEmpty }
+    public var isRunning: Bool { monitor != nil }
 
     public func start() {
-        guard monitors.isEmpty else { return }
-        let handlers: [(NSEvent.EventTypeMask, (NSEvent) -> Void)] = [
-            (.leftMouseDown, { [weak self] _ in self?.mouseDown() }),
-            (.leftMouseDragged, { [weak self] event in self?.mouseDragged(event) }),
-            (.leftMouseUp, { [weak self] _ in self?.mouseUp() }),
-        ]
-        monitors = handlers.compactMap { mask, handler in
-            NSEvent.addGlobalMonitorForEvents(matching: mask) { event in
-                MainActor.assumeIsolated {
-                    handler(event)
+        guard monitor == nil else { return }
+        // 合并为单个全局事件监听，减少系统窗口服务的事件分发开销。
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) {
+            [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                switch event.type {
+                case .leftMouseDown: self.mouseDown()
+                case .leftMouseDragged: self.mouseDragged(event)
+                case .leftMouseUp: self.mouseUp()
+                default: break
                 }
             }
         }
         #if DEBUG
-            logger.notice("start: monitors=\(self.monitors.count)")
+            logger.notice("start: monitors=\(self.monitor == nil ? 0 : 1)")
         #endif
     }
 
     public func stop() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors.removeAll()
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
         mouseUp()
     }
 

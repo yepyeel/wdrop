@@ -46,12 +46,14 @@ public struct ExtractionService: Sendable {
                 // SE-02：记下失联状态，之后健康检查发现恢复时才能重新安排提取。
                 if item.storage == .reference { _ = try? library.checkHealth(of: item) }
                 guard let item = try? library.database.item(id: item.id) else { continue }
-                let text = library.currentURL(of: item).flatMap { url -> String? in
-                    // PRD-02 §12：引用不触发下载，没有下载的文件只用文件名和元数据
-                    guard item.storage != .reference || !isDataless(url) else { return nil }
-                    return TextExtractor.extract(
-                        from: url, type: TextExtractor.type(forFileName: item.title), limit: limit
-                    ).text
+                let text = autoreleasepool {
+                    library.currentURL(of: item).flatMap { url -> String? in
+                        // PRD-02 §12：引用不触发下载，没有下载的文件只用文件名和元数据
+                        guard item.storage != .reference || !isDataless(url) else { return nil }
+                        return TextExtractor.extract(
+                            from: url, type: TextExtractor.type(forFileName: item.title), limit: limit
+                        ).text
+                    }
                 }
                 do {
                     try library.database.saveExtraction(text, for: item.id, extractedFrom: item)
