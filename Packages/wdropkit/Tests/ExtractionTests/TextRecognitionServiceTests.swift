@@ -152,11 +152,13 @@ final class TextRecognitionServiceTests {
     func cancellationLeavesTheImageQueued() async throws {
         let image = try library.addFiles([try file("大图.png")], to: .library, as: .copy)
         let started = AsyncStream.makeStream(of: Void.self)
-        let service = TextRecognitionService(library: library, isDataless: { _ in false }) { _ in
-            started.continuation.yield()
-            try? await Task.sleep(for: .seconds(30))
-            return nil
-        }
+        let service = TextRecognitionService(
+            library: library, isDataless: { _ in false },
+            recognize: { _ in
+                started.continuation.yield()
+                try? await Task.sleep(for: .seconds(30))
+                return nil
+            })
         let task = Task { await service.processBacklog() }
         for await _ in started.stream { break }
 

@@ -79,7 +79,9 @@ struct ItemSearchTests {
 
     /// SE-07、ST-05：堆中图片的文字命中整个堆，子条目不单独出现；长词和短词都一样。
     @Test func findsStacksByTheirImagesText() throws {
-        let files = [Item(zone: .shelf, kind: .image, title: "a.png"), Item(zone: .shelf, kind: .image, title: "b.png")]
+        let files = [
+            Item(zone: .shelf, kind: .image, title: "a.png"), Item(zone: .shelf, kind: .image, title: "b.png"),
+        ]
         try database.insert(Item(zone: .shelf, kind: .image, title: "两张截图"), files: files)
         try database.saveRecognition("ORCHIDALPHA 6201", for: files[0].id)
         try database.saveRecognition("VIOLETBETA 8502", for: files[1].id)

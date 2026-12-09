@@ -119,12 +119,13 @@ private struct SettingsDetail: View {
                 controller: classification, database: model.database,
                 redirect: model.settingsRedirect?.target == .classification ? model.settingsRedirect : nil,
                 onReturnFromRedirect: { model.returnFromSettingsRedirect() },
-                onDismissRedirect: { model.dismissSettingsRedirect() }
-            ) {
-                model.redirectToSettings(
-                    .models, from: .classification,
-                    message: "Configure a decision model before turning on Smart Categories.")
-            }
+                onDismissRedirect: { model.dismissSettingsRedirect() },
+                onOpenModels: {
+                    model.redirectToSettings(
+                        .models, from: .classification,
+                        message: "Configure a decision model before turning on Smart Categories.")
+                }
+            )
         case .categories:
             CategoriesSettingsView(controller: classification, database: model.database) { page, message in
                 model.redirectToSettings(page, from: .categories, message: message)

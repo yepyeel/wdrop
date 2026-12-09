@@ -1,57 +1,101 @@
 name: CI
 
+# `checks`, `build-and-test` and `release-build` are required status checks on `main`. The workflow therefore runs
+# on every push and pull request: a path filter on the trigger would leave those checks pending forever on a
+# docs-only pull request. The `changes` job decides instead, and the other jobs are skipped (which GitHub reports
+# as passing) when only docs or release-only files changed.
+
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "LICENSE"
-      - ".gitignore"
-      - ".swift-format"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/assets/**"
-      - ".github/workflows/release.yml"
-      - "Config/Local.xcconfig.example"
-      - "Design/**"
-      - "Scripts/release.sh"
-      - "Scripts/make-dmg.sh"
-      - "Scripts/dmg-layout.py"
-      - "Scripts/generate-icons.py"
   pull_request:
-    paths-ignore:
-      - "**/*.md"
-      - "LICENSE"
-      - ".gitignore"
-      - ".swift-format"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/assets/**"
-      - ".github/workflows/release.yml"
-      - "Config/Local.xcconfig.example"
-      - "Design/**"
-      - "Scripts/release.sh"
-      - "Scripts/make-dmg.sh"
-      - "Scripts/dmg-layout.py"
-      - "Scripts/generate-icons.py"
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The Xcode that builds every CI run and every release (release.yml, compat-smoke.yml use the same one). The
+  # oldest supported toolchain is this one; upgrade it on purpose, in all three workflows at once.
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
 jobs:
-  build-and-test:
-    # wdrop runs on macOS 14+, but building needs Xcode 26+ (Swift 6.2), so CI uses the macOS 26 runner.
-    # macOS 26-only APIs without an availability check fail to compile against the macOS 14 deployment target.
-    runs-on: macos-26
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether anything besides docs changed
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          code=true
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]] \
+            && files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
+            code=false
+            while IFS= read -r path; do
+              case "$path" in
+                "" | *.md | LICENSE | .gitignore | .github/ISSUE_TEMPLATE/* | .github/assets/* | \
+                  .github/workflows/release.yml | Config/Local.xcconfig.example | Design/* | \
+                  Scripts/release.sh | Scripts/make-dmg.sh | Scripts/dmg-layout.py | Scripts/generate-icons.py) ;;
+                *)
+                  echo "Code changed: $path"
+                  code=true
+                  break
+                  ;;
+              esac
+            done <<<"$files"
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Run the build and test jobs: $code"
+
+  checks:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # wdrop runs on macOS 14+, but building needs Xcode 26+ (Swift 6.2), so CI uses the macOS 26 runner.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
+
+      - name: Check formatting
+        run: |
+          swift format lint --strict --recursive \
+            wdrop wdrop-mcp Packages/wdropkit/Package.swift Packages/wdropkit/Sources Packages/wdropkit/Tests Scripts
 
       - name: Check build isolation settings
         run: bash Scripts/test-build-isolation.sh
 
       - name: Test the minimum system check
         run: zsh Scripts/test-check-minimum-system.sh
+
+      - name: Test the appcast release notes script
+        run: python3 Scripts/test-update-appcast-notes.py
+
+  build-and-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # macOS 26-only APIs without an availability check fail to compile against the macOS 14 deployment target.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
 
       - name: Run wdropkit unit tests
         run: swift test --package-path Packages/wdropkit
@@ -67,77 +111,44 @@ jobs:
       - name: Check minimum system version
         run: zsh Scripts/check-minimum-system.sh .build/xcode/Build/Products/Debug/wdrop-dev.app
 
+  release-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The optimizer only runs outside Debug. v1.4.0's first release run crashed swift-frontend while archiving
+    # Release, which a Debug-only CI could not catch. Same configuration as the release archive, ad-hoc signed.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
+
+      - name: Build wdrop (Release, ad-hoc signed)
+        run: |
+          xcodebuild -project wdrop.xcodeproj -scheme wdrop -configuration Release \
+            -destination "platform=macOS,arch=$(uname -m)" \
+            -derivedDataPath .build/xcode \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Check minimum system version
+        run: zsh Scripts/check-minimum-system.sh .build/xcode/Build/Products/Release/wdrop.app
+
+  notify-failure:
+    needs: [changes, checks, build-and-test, release-build]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Notify Kettu on failure
-        if: failure()
         continue-on-error: true
         env:
           KETTU_WEBHOOK_URL: ${{ secrets.KETTU_WEBHOOK_URL }}
           KETTU_WEBHOOK_SECRET: ${{ secrets.KETTU_WEBHOOK_SECRET }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import hmac
-          import json
-          import os
-          import sys
-          import urllib.request
-          import uuid
-
-          url = os.environ.get("KETTU_WEBHOOK_URL", "").strip()
-          if not url:
-              print("Skipping Kettu failure notification (KETTU_WEBHOOK_URL not configured).")
-              sys.exit(0)
-
-          repo = os.environ.get("GITHUB_REPOSITORY", "")
-          run_id = os.environ.get("GITHUB_RUN_ID", "0")
-          run_number = os.environ.get("GITHUB_RUN_NUMBER", "0")
-          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-          head_branch = os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME", "")
-
-          workflow_run = {
-              "id": int(run_id or "0"),
-              "run_number": int(run_number or "0"),
-              "name": os.environ.get("GITHUB_WORKFLOW", ""),
-              "event": os.environ.get("GITHUB_EVENT_NAME", ""),
-              "status": "completed",
-              "conclusion": "failure",
-              "head_branch": head_branch,
-              "head_sha": os.environ.get("GITHUB_SHA", ""),
-              "actor": {"login": os.environ.get("GITHUB_ACTOR", "")},
-              "html_url": f"{server_url}/{repo}/actions/runs/{run_id}",
-          }
-
-          pr_number = os.environ.get("PR_NUMBER", "").strip()
-          if pr_number:
-              workflow_run["pull_requests"] = [
-                  {
-                      "number": int(pr_number),
-                      "title": os.environ.get("PR_TITLE", ""),
-                  }
-              ]
-
-          payload = {
-              "action": "completed",
-              "repository": {"full_name": repo},
-              "workflow_run": workflow_run,
-          }
-
-          body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-          headers = {
-              "Content-Type": "application/json",
-              "User-Agent": "GitHub-Actions-Kettu-Notify",
-              "X-GitHub-Event": "workflow_run",
-              "X-GitHub-Delivery": str(uuid.uuid4()),
-          }
-
-          secret = os.environ.get("KETTU_WEBHOOK_SECRET", "")
-          if secret:
-              sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-              headers["X-Hub-Signature-256"] = f"sha256={sig}"
-
-          req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-          with urllib.request.urlopen(req, timeout=15) as resp:
-              print(f"Kettu failure notification sent (HTTP {resp.status}).")
-          PY
+        run: python3 .github/scripts/notify-kettu-failure.py
