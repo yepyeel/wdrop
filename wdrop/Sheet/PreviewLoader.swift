@@ -46,18 +46,22 @@ final class PreviewLoader {
             self.isLargePreview = isLargePreview
         }
     }
-    private let richTexts = NSCache<NSString, Box<AttributedString>>()
+    private let richTexts = NSCache<NSString, CachedAttributedString>()
     /// CB-27、D-105：查看窗口中按原格式排版的富文本。带图片的不缓存，见 `richDocument(for:limit:)`。
-    private let richDocuments = NSCache<NSString, Box<NSAttributedString>>()
-    private let codes = NSCache<NSString, Box<AttributedString?>>()
+    private let richDocuments = NSCache<NSString, NSAttributedString>()
+    private let codes = NSCache<NSString, CachedOptionalAttributedString>()
     private var appIcons: [String: NSImage] = [:]
     /// CB-09：网站图标同样限制数量，浏览过的域名不能一直占用内存。
-    private let siteIcons = NSCache<NSString, Box<SiteIcon>>()
+    private let siteIcons = NSCache<NSString, SiteIcon>()
     private var appTints: [String: NSColor] = [:]
 
-    private struct SiteIcon {
+    private nonisolated final class SiteIcon {
         let image: NSImage
         let fetchedAt: Date
+        init(image: NSImage, fetchedAt: Date) {
+            self.image = image
+            self.fetchedAt = fetchedAt
+        }
     }
 
     init(library: Library) {
@@ -128,7 +132,7 @@ final class PreviewLoader {
             siteIcons.removeObject(forKey: key)
             return nil
         }
-        if let cached = siteIcons.object(forKey: key)?.value, cached.fetchedAt == fetchedAt {
+        if let cached = siteIcons.object(forKey: key), cached.fetchedAt == fetchedAt {
             return cached.image
         }
         guard let stored = try? database.siteIcon(for: host), !stored.data.isEmpty,
@@ -137,7 +141,7 @@ final class PreviewLoader {
             siteIcons.removeObject(forKey: key)
             return nil
         }
-        siteIcons.setObject(Box(SiteIcon(image: icon, fetchedAt: stored.fetchedAt)), forKey: key)
+        siteIcons.setObject(SiteIcon(image: icon, fetchedAt: stored.fetchedAt), forKey: key)
         return icon
     }
 
@@ -461,7 +465,7 @@ final class PreviewLoader {
         }
         let code = await Self.highlight(text ?? item.searchText, category: item.category, limit: limit)
         guard !Task.isCancelled, acceptsContent, generation == contentGeneration else { return nil }
-        codes.setObject(Box(code), forKey: key)
+        codes.setObject(CachedOptionalAttributedString(code), forKey: key)
         return code
     }
 
@@ -483,14 +487,14 @@ final class PreviewLoader {
         let generation = contentGeneration
         let key = "\(item.id)-\(item.contentHash ?? "")-\(limit)" as NSString
         if let cached = richDocuments.object(forKey: key) {
-            return cached.value
+            return cached
         }
         guard let (document, hasImages) = await Self.loadRichDocument(for: item, in: database, limit: limit) else {
             return nil
         }
         guard !Task.isCancelled, acceptsContent, generation == contentGeneration else { return nil }
         // 解码后的图片不计入缓存预算，带图片的文档回看时重新生成。
-        if !hasImages { richDocuments.setObject(Box(document), forKey: key) }
+        if !hasImages { richDocuments.setObject(document, forKey: key) }
         return document
     }
 
@@ -565,7 +569,7 @@ final class PreviewLoader {
         }
         guard let text = await Self.loadRichText(for: item, in: database, size: size, limit: limit) else { return nil }
         guard !Task.isCancelled, acceptsContent, generation == contentGeneration else { return nil }
-        richTexts.setObject(Box(text), forKey: key)
+        richTexts.setObject(CachedAttributedString(text), forKey: key)
         return text
     }
 
@@ -766,8 +770,13 @@ private final class ImageCache {
     }
 }
 
-/// `NSCache` 只能保存类的实例。
-private final class Box<Value> {
-    let value: Value
-    init(_ value: Value) { self.value = value }
+/// `NSCache` 只能保存类的实例；使用具体的非泛型 `nonisolated` 类，避免默认 MainActor 隔离下泛型 `deinit` 在 macOS 14 Release 全模块优化中触发编译器崩溃。
+private nonisolated final class CachedAttributedString {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+}
+
+private nonisolated final class CachedOptionalAttributedString {
+    let value: AttributedString?
+    init(_ value: AttributedString?) { self.value = value }
 }
