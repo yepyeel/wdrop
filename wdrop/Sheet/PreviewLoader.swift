@@ -1,10 +1,14 @@
 import AppKit
+import Compression
 import Core
 import CoreImage
+import CryptoKit
+import Darwin
 import ImageIO
 import QuickLookThumbnailing
 import Storage
 import UniformTypeIdentifiers
+import os
 
 /// 卡片预览用到的图片和文字（SH-20、SH-21）：在后台生成，缓存在内存中。
 final class PreviewLoader {
@@ -40,6 +44,7 @@ final class PreviewLoader {
         let task: Task<Image?, Never>
         let isLargePreview: Bool
         var waiters: Set<UUID> = []
+        var didCacheResult = false
 
         init(task: Task<Image?, Never>, isLargePreview: Bool) {
             self.task = task
@@ -51,11 +56,13 @@ final class PreviewLoader {
     private let richDocuments = NSCache<NSString, NSAttributedString>()
     private let codes = NSCache<NSString, CachedOptionalAttributedString>()
     private var appIcons: [String: NSImage] = [:]
+    /// 16 pt 菜单图标缓存，避免筛选菜单每次重绘都复制 NSImage。
+    private var menuAppIcons: [String: NSImage] = [:]
     /// CB-09：网站图标同样限制数量，浏览过的域名不能一直占用内存。
     private let siteIcons = NSCache<NSString, SiteIcon>()
     private var appTints: [String: NSColor] = [:]
 
-    private nonisolated final class SiteIcon {
+    private nonisolated final class SiteIcon: @unchecked Sendable {
         let image: NSImage
         let fetchedAt: Date
         init(image: NSImage, fetchedAt: Date) {
@@ -94,6 +101,18 @@ final class PreviewLoader {
         return icon
     }
 
+    /// 菜单中使用的 16 pt 图标，按 bundleID 复用，避免渲染菜单时反复 `copy()`。
+    func menuAppIcon(for bundleID: String) -> NSImage? {
+        guard acceptsContent, bundleID != Item.otherDeviceSource else { return nil }
+        if let cached = menuAppIcons[bundleID] {
+            return cached
+        }
+        guard let icon = appIcon(for: bundleID), let small = icon.copy() as? NSImage else { return nil }
+        small.size = NSSize(width: 16, height: 16)
+        menuAppIcons[bundleID] = small
+        return small
+    }
+
     /// 卡片头部的底色：来源 App 图标的平均颜色（Q-06 的方案 B）。
     func tint(for bundleID: String) -> NSColor? {
         guard acceptsContent else { return nil }
@@ -115,7 +134,13 @@ final class PreviewLoader {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
         NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: NSRect(x: 0, y: 0, width: 1, height: 1))
+        // 优先从 32 pt 表示取平均色，避免解开 1024×1024 .icns 高清层。
+        if let rep = image.bestRepresentation(for: NSRect(x: 0, y: 0, width: 32, height: 32), context: nil, hints: nil)
+        {
+            rep.draw(in: NSRect(x: 0, y: 0, width: 1, height: 1))
+        } else {
+            image.draw(in: NSRect(x: 0, y: 0, width: 1, height: 1))
+        }
         NSGraphicsContext.restoreGraphicsState()
         return bitmap.colorAt(x: 0, y: 0)
     }
@@ -145,9 +170,46 @@ final class PreviewLoader {
         return icon
     }
 
+    /// 异步读取网站图标，避免卡片在主线程同步访问 SQLite 和解码 PNG。
+    func siteIconAsync(for host: String) async -> NSImage? {
+        guard acceptsContent else { return nil }
+        let generation = contentGeneration
+        let key = host as NSString
+        let cached = siteIcons.object(forKey: key)
+        let database = database
+        let outcome = await Task.detached(priority: .userInitiated) { () -> (status: Int, icon: SiteIcon?) in
+            guard let fetchedAt = try? database.siteIconFetchedAt(for: host) else {
+                return (0, nil)
+            }
+            if let cached, cached.fetchedAt == fetchedAt {
+                return (1, cached)
+            }
+            guard let stored = try? database.siteIcon(for: host), !stored.data.isEmpty,
+                let image = NSImage(data: stored.data)
+            else {
+                return (0, nil)
+            }
+            return (2, SiteIcon(image: image, fetchedAt: stored.fetchedAt))
+        }.value
+        guard !Task.isCancelled, acceptsContent, generation == contentGeneration else { return nil }
+        switch outcome.status {
+        case 0:
+            siteIcons.removeObject(forKey: key)
+            return nil
+        case 1:
+            return outcome.icon?.image
+        default:
+            if let entry = outcome.icon {
+                siteIcons.setObject(entry, forKey: key)
+                return entry.image
+            }
+            return nil
+        }
+    }
+
     // MARK: - 图片和文件
 
-    /// SH-11、D-97：闲置时停止接纳加载结果，清空浏览产生的全部缓存。
+    /// SH-11、D-97：闲置时停止接纳加载结果，清空浏览产生的全部缓存，并释放 Core Image Metal 上下文。
     /// 正在同步解码的任务无法中途停止，完成后通过世代检查丢弃结果。
     func releaseIdleCaches() {
         acceptsContent = false
@@ -159,11 +221,13 @@ final class PreviewLoader {
         thumbnailRequests.removeAll()
         thumbnails.removeAll()
         releaseLargePreviews()
+        PreviewImageDecoder.releaseIdleContexts()
         richTexts.removeAllObjects()
         richDocuments.removeAllObjects()
         codes.removeAllObjects()
         siteIcons.removeAllObjects()
         appIcons.removeAll()
+        menuAppIcons.removeAll()
         appTints.removeAll()
     }
 
@@ -188,6 +252,11 @@ final class PreviewLoader {
     func releaseLargePreviews() {
         stopLargePreviewLoading()
         largePreviews.removeAll()
+    }
+
+    /// CB-15、CB-30、D-36：按现存未删除且非敏感的图片条目对账清理磁盘缩略图缓存（含异常遗留 `.tmp`）。
+    nonisolated static func reconcileDiskThumbnails(in paths: AppPaths, database: AppDatabase) async {
+        await DiskThumbnailCache.shared.reconcile(in: paths.thumbnails, database: database)
     }
 
     struct CacheStatistics {
@@ -258,7 +327,8 @@ final class PreviewLoader {
         guard !Task.isCancelled, acceptsContent, contentGeneration == self.contentGeneration,
             !isLargePreview || (acceptsLargePreviews && generation == largePreviewGeneration)
         else { return nil }
-        if let image {
+        if let image, !load.didCacheResult {
+            load.didCacheResult = true
             cache.insert(image, for: key)
         }
         return image
@@ -272,19 +342,53 @@ final class PreviewLoader {
         let library = library
         let fileURL: URL? = item.isFile ? await Task.detached { library.currentURL(of: item) }.value : nil
         if item.isFile, fileURL == nil { return nil }
+        let diskCacheDirectory: URL? =
+            maximumPixelSize <= Self.thumbnailPixelSize && library.isStorageAvailable && !item.isSensitive
+                && item.deletedAt == nil
+            ? library.store.paths.thumbnails : nil
         guard
             let (thumbnail, pixelSize) = await Self.imageThumbnail(
-                for: item, in: database, fileURL: fileURL, maximumPixelSize: maximumPixelSize), !Task.isCancelled
+                for: item, in: database, fileURL: fileURL, maximumPixelSize: maximumPixelSize,
+                diskCacheDirectory: diskCacheDirectory), !Task.isCancelled
         else { return nil }
         return Image(
             image: NSImage(cgImage: thumbnail, size: .zero), pixelSize: pixelSize,
             decodedByteCount: thumbnail.bytesPerRow * thumbnail.height)
     }
 
-    /// SH-12、D-95：大预览有专用通道，不排在卡片后面；全局最多一张缩略图与一张大图同时解码。
+    /// SH-12、D-95：大预览有专用通道，不排在卡片后面；非敏感缩略图优先命中磁盘 LZ4 位图缓存（~0.2 ms，零 CIContext 开销）。
     private static func imageThumbnail(
-        for item: Item, in database: AppDatabase, fileURL: URL?, maximumPixelSize: Int
+        for item: Item, in database: AppDatabase, fileURL: URL?, maximumPixelSize: Int,
+        diskCacheDirectory: URL?
     ) async -> (CGImage, CGSize?)? {
+        if let diskCacheDirectory,
+            let key = DiskThumbnailCache.key(for: item, maximumPixelSize: maximumPixelSize)
+        {
+            if let hit = await Task.detached(
+                priority: .userInitiated,
+                operation: {
+                    DiskThumbnailCache.load(named: key.filename, in: diskCacheDirectory)
+                }
+            ).value {
+                return hit
+            }
+            let decoder =
+                maximumPixelSize > thumbnailPixelSize
+                ? PreviewImageDecoder.largePreviews : PreviewImageDecoder.thumbnails
+            guard
+                let decoded = await decoder.thumbnail(
+                    for: item, in: database, fileURL: fileURL, maximumPixelSize: maximumPixelSize)
+            else { return nil }
+            let image = decoded.0
+            let pixelSize = decoded.1
+            let itemID = item.id
+            Task.detached(priority: .utility) {
+                await DiskThumbnailCache.shared.store(
+                    itemID: itemID, key: key, image: image, pixelSize: pixelSize,
+                    in: diskCacheDirectory, database: database)
+            }
+            return decoded
+        }
         let decoder =
             maximumPixelSize > thumbnailPixelSize
             ? PreviewImageDecoder.largePreviews : PreviewImageDecoder.thumbnails
@@ -293,7 +397,10 @@ final class PreviewLoader {
     }
 
     private func fileThumbnail(for item: Item) async -> Image? {
-        guard let url = currentURL(of: item) else { return nil }
+        let library = library
+        guard let url = await Task.detached(priority: .userInitiated, operation: { library.currentURL(of: item) }).value
+        else { return nil }
+        guard !Task.isCancelled else { return nil }
         let request = QLThumbnailGenerator.Request(
             fileAt: url, size: CGSize(width: 120, height: 120), scale: 2, representationTypes: .thumbnail)
         let requestID = UUID()
@@ -325,9 +432,10 @@ final class PreviewLoader {
         if item.storage != .reference, let byteSize = item.byteSize {
             return byteSize
         }
-        guard let url = currentURL(of: item) else { return nil }
-        return await Task.detached {
-            (try? url.resourceValues(forKeys: [.totalFileSizeKey, .fileSizeKey])).flatMap {
+        let library = library
+        return await Task.detached(priority: .utility) {
+            guard let url = library.currentURL(of: item) else { return nil }
+            return (try? url.resourceValues(forKeys: [.totalFileSizeKey, .fileSizeKey])).flatMap {
                 ($0.totalFileSize ?? $0.fileSize).map(Int64.init)
             }
         }.value
@@ -346,28 +454,58 @@ final class PreviewLoader {
 
     // MARK: - 原始纯文本（CB-22、CB-27、U-05）
 
+    private nonisolated enum PlainTextCandidate: Sendable {
+        case utf8(Data)
+        case utf16(Data)
+        case utf16External(Data)
+        case plainText(Data)
+        case url(Data)
+        case rtf(Data)
+        case rtfd(Data)
+        case html(Data)
+    }
+
     /// 按稳定的条目 UUID 读取保存的全部原始纯文本（按 `itemIndex` 合并多段，保留预格式化空白与超长正文；
-    /// 避免 SQLite 复用已删除的整数 rowID 导致读到其他条目的正文）。
+    /// 事务内仅按优先级取出必要的原始表示 Data，退出读事务后再执行 RTF/RTFD/HTML 解码，不占用 SQLite 读连接）。
     nonisolated static func loadPlainText(for item: Item, in database: AppDatabase) -> String {
-        guard let result = try? database.itemAndRepresentations(id: item.id) else {
-            return item.searchText
-        }
-        let representations = result.representations
-        if !representations.isEmpty {
-            var groups: [(index: Int, reps: [Representation])] = []
-            for rep in representations {
-                if let last = groups.last, last.index == rep.itemIndex {
-                    groups[groups.count - 1].reps.append(rep)
+        let fetched: (fallback: String, groups: [[PlainTextCandidate]])? = try? database.withRepresentationSnapshot(
+            of: item.id
+        ) { currentItem, metadata, loadData in
+            guard !metadata.isEmpty else { return (currentItem.searchText, []) }
+            var groupedMetas: [(index: Int, metas: [Representation.Metadata])] = []
+            for meta in metadata {
+                if let last = groupedMetas.last, last.index == meta.itemIndex {
+                    groupedMetas[groupedMetas.count - 1].metas.append(meta)
                 } else {
-                    groups.append((rep.itemIndex, [rep]))
+                    groupedMetas.append((meta.itemIndex, [meta]))
                 }
             }
-            let segments = groups.compactMap { extractPlainText(from: $0.reps) }
-            if !segments.isEmpty {
-                return segments.joined(separator: "\n")
+            let groups = try groupedMetas.map { group -> [PlainTextCandidate] in
+                func loadFirst(_ typeID: String) throws -> Data? {
+                    guard let meta = group.metas.first(where: { $0.type == typeID }) else { return nil }
+                    return try loadData(meta.itemIndex, meta.position)
+                }
+                // UTF-8 纯文本必然解码成功，命中后无需再读取同组的其他格式。
+                if let data = try loadFirst(UTType.utf8PlainText.identifier) {
+                    return [.utf8(data)]
+                }
+                var candidates: [PlainTextCandidate] = []
+                if let data = try loadFirst(UTType.utf16PlainText.identifier) { candidates.append(.utf16(data)) }
+                if let data = try loadFirst(UTType.utf16ExternalPlainText.identifier) {
+                    candidates.append(.utf16External(data))
+                }
+                if let data = try loadFirst(UTType.plainText.identifier) { candidates.append(.plainText(data)) }
+                if let data = try loadFirst(UTType.url.identifier) { candidates.append(.url(data)) }
+                if let data = try loadFirst(UTType.rtf.identifier) { candidates.append(.rtf(data)) }
+                if let data = try loadFirst(UTType.flatRTFD.identifier) { candidates.append(.rtfd(data)) }
+                if let data = try loadFirst(UTType.html.identifier) { candidates.append(.html(data)) }
+                return candidates
             }
+            return (currentItem.searchText, groups)
         }
-        return result.item.searchText
+        guard let fetched else { return item.searchText }
+        let segments = fetched.groups.compactMap(decodePlainText(from:))
+        return segments.isEmpty ? fetched.fallback : segments.joined(separator: "\n")
     }
 
     /// 支持提取为纯文本的剪贴板表示类型，供多段文字判断与正文读取保持同一口径。
@@ -396,48 +534,35 @@ final class PreviewLoader {
         return Set(types.filter { extractableTextTypes.contains($0.type) }.map(\.itemIndex)).count
     }
 
-    private nonisolated static func extractPlainText(from representations: [Representation]) -> String? {
-        if let utf8 = representations.first(where: { $0.type == UTType.utf8PlainText.identifier }) {
-            return String(decoding: utf8.data, as: UTF8.self)
-        }
-        if let utf16 = representations.first(where: { $0.type == UTType.utf16PlainText.identifier }),
-            let text = Representation.decodeUTF16(utf16.data, external: false)
-        {
-            return text
-        }
-        if let utf16External = representations.first(where: { $0.type == UTType.utf16ExternalPlainText.identifier }),
-            let text = Representation.decodeUTF16(utf16External.data, external: true)
-        {
-            return text
-        }
-        if let plain = representations.first(where: { $0.type == UTType.plainText.identifier }),
-            let text = Representation.decodePlainText(plain.data)
-        {
-            return text
-        }
-        if let url = representations.first(where: { $0.type == UTType.url.identifier }),
-            let text = Representation.decodeNonFileURL(url.data)
-        {
-            return text
-        }
-        if let rtf = representations.first(where: { $0.type == UTType.rtf.identifier }),
-            let attributed = NSAttributedString(rtf: rtf.data, documentAttributes: nil)
-        {
-            return attributed.string
-        }
-        // CB-27：只有 RTFD 的一段同样计入多段文字，查看和「复制」用同一份正文；附件的占位符不算文字，
-        // 只有附件时继续尝试同一项的 HTML。
-        if let rtfd = representations.first(where: { $0.type == UTType.flatRTFD.identifier }),
-            let text = NSAttributedString(rtfd: rtfd.data, documentAttributes: nil)?.string
-                .replacing("\u{FFFC}", with: ""),
-            !text.allSatisfy(\.isWhitespace)
-        {
-            return text
-        }
-        if let html = representations.first(where: { $0.type == UTType.html.identifier }),
-            let text = HTMLText.rawPlainText(from: html.data)
-        {
-            return text
+    private nonisolated static func decodePlainText(from candidates: [PlainTextCandidate]) -> String? {
+        for candidate in candidates {
+            switch candidate {
+            case .utf8(let data):
+                return String(decoding: data, as: UTF8.self)
+            case .utf16(let data):
+                if let text = Representation.decodeUTF16(data, external: false) { return text }
+            case .utf16External(let data):
+                if let text = Representation.decodeUTF16(data, external: true) { return text }
+            case .plainText(let data):
+                if let text = Representation.decodePlainText(data) { return text }
+            case .url(let data):
+                if let text = Representation.decodeNonFileURL(data) { return text }
+            case .rtf(let data):
+                if let attributed = NSAttributedString(rtf: data, documentAttributes: nil) {
+                    return attributed.string
+                }
+            // CB-27：只有 RTFD 的一段同样计入多段文字，查看和「复制」用同一份正文；附件的占位符不算文字，
+            // 只有附件时继续尝试同一项的 HTML。
+            case .rtfd(let data):
+                if let text = NSAttributedString(rtfd: data, documentAttributes: nil)?.string
+                    .replacing("\u{FFFC}", with: ""),
+                    !text.allSatisfy(\.isWhitespace)
+                {
+                    return text
+                }
+            case .html(let data):
+                if let text = HTMLText.rawPlainText(from: data) { return text }
+            }
         }
         return nil
     }
@@ -498,31 +623,63 @@ final class PreviewLoader {
         return document
     }
 
+    private nonisolated enum RichCandidate: Sendable {
+        case rtfd(Data)
+        case rtf(Data)
+        case html(Data)
+    }
+
     @concurrent
     private static func loadRichDocument(
         for item: Item, in database: AppDatabase, limit: Int
     ) async -> (NSAttributedString, Bool)? {
-        guard let result = try? database.itemAndRepresentations(id: item.id),
-            Set(result.representations.filter { extractableTextTypes.contains($0.type) }.map(\.itemIndex)).count <= 1
-        else { return nil }
-        let representations = result.representations
-        func data(of type: UTType) -> Data? {
-            representations.first { $0.type == type.identifier }?.data
+        // 先只查轻量元数据判断段数和字节上限，仅加载需要的富文本候选，跳过同条目携带的大图片 BLOB。
+        let candidates: [RichCandidate]? = try? database.withRepresentationSnapshot(of: item.id) {
+            _, metadata, loadData in
+            guard Set(metadata.filter { extractableTextTypes.contains($0.type) }.map(\.itemIndex)).count <= 1 else {
+                return []
+            }
+            var found: [RichCandidate] = []
+            if let meta = metadata.first(where: { $0.type == UTType.flatRTFD.identifier }),
+                let data = try loadData(meta.itemIndex, meta.position)
+            {
+                found.append(.rtfd(data))
+            }
+            if let meta = metadata.first(where: { $0.type == UTType.rtf.identifier }),
+                let data = try loadData(meta.itemIndex, meta.position)
+            {
+                found.append(.rtf(data))
+            }
+            if let meta = metadata.first(where: { $0.type == UTType.html.identifier }),
+                meta.byteCount <= maximumHTMLByteCount,
+                let data = try loadData(meta.itemIndex, meta.position)
+            {
+                found.append(.html(data))
+            }
+            return found
         }
-        let text: NSMutableAttributedString
-        if let rtfd = data(of: .flatRTFD), let document = RichTextDocument.rtf(rtfd, isRTFD: true, limit: limit) {
-            text = document
-        } else if let rtf = data(of: .rtf), let document = RichTextDocument.rtf(rtf, isRTFD: false, limit: limit) {
-            text = document
-        } else if let html = data(of: .html), html.count <= maximumHTMLByteCount,
-            let document = HTMLRichText.document(from: html, limit: limit)
-        {
-            // HTML 中的图片不加载（D-13），排版时已换成图标。
-            return Task.isCancelled ? nil : (RichTextDocument.html(document), false)
-        } else {
-            return nil
+        guard let candidates, !candidates.isEmpty else { return nil }
+        var text: NSMutableAttributedString?
+        for candidate in candidates {
+            guard !Task.isCancelled else { return nil }
+            switch candidate {
+            case .rtfd(let rtfd):
+                if let document = RichTextDocument.rtf(rtfd, isRTFD: true, limit: limit) {
+                    text = document
+                }
+            case .rtf(let rtf):
+                if let document = RichTextDocument.rtf(rtf, isRTFD: false, limit: limit) {
+                    text = document
+                }
+            case .html(let html):
+                if let document = HTMLRichText.document(from: html, limit: limit) {
+                    // HTML 中的图片不加载（D-13），排版时已换成图标。
+                    return Task.isCancelled ? nil : (RichTextDocument.html(document), false)
+                }
+            }
+            if text != nil { break }
         }
-        guard !Task.isCancelled else { return nil }
+        guard let text, !Task.isCancelled else { return nil }
         let hasImages = await embedImages(in: text)
         guard !Task.isCancelled else { return nil }
         return (text, hasImages)
@@ -577,11 +734,16 @@ final class PreviewLoader {
     private static func loadRichText(
         for item: Item, in database: AppDatabase, size: CGFloat, limit: Int
     ) async -> AttributedString? {
-        // 按稳定 UUID 读取表示；多段文字条目包含多个可提取文字的 itemIndex，交由纯文本合并视图展示全部段落。
-        guard let result = try? database.itemAndRepresentations(id: item.id),
-            Set(result.representations.filter { extractableTextTypes.contains($0.type) }.map(\.itemIndex)).count <= 1,
-            let data = result.representations.first(where: { $0.type == UTType.rtf.identifier })?.data,
-            let source = NSAttributedString(rtf: data, documentAttributes: nil)
+        // 按稳定 UUID 先只读元数据，确认单段文字后再只加载 RTF BLOB，避免把图片或 HTML 一并拉进内存。
+        let rtfData: Data? =
+            (try? database.withRepresentationSnapshot(of: item.id) { _, metadata, loadData in
+                guard Set(metadata.filter { extractableTextTypes.contains($0.type) }.map(\.itemIndex)).count <= 1,
+                    let meta = metadata.first(where: { $0.type == UTType.rtf.identifier })
+                else { return nil }
+                return try loadData(meta.itemIndex, meta.position)
+            }) ?? nil
+        guard let rtfData,
+            let source = NSAttributedString(rtf: rtfData, documentAttributes: nil)
         else { return nil }
         // 按 Swift 字符（字形簇）边界截断，与页脚字数统计和截断提示保持同一计数单位，避免 emoji 等代理对提前截断。
         let string = source.string
@@ -589,17 +751,27 @@ final class PreviewLoader {
         let utf16Length = string[..<endIndex].utf16.count
         let range = NSRange(location: 0, length: min(utf16Length, source.length))
         let output = NSMutableAttributedString(string: source.attributedSubstring(from: range).string)
+        let regularFont = NSFont.systemFont(ofSize: size, weight: .regular)
+        let boldFont = NSFont.systemFont(ofSize: size, weight: .semibold)
+        let italicFont =
+            NSFont(descriptor: regularFont.fontDescriptor.withSymbolicTraits(.italic), size: size) ?? regularFont
+        let boldItalicFont =
+            NSFont(descriptor: boldFont.fontDescriptor.withSymbolicTraits(.italic), size: size) ?? boldFont
         source.enumerateAttributes(in: range) { attributes, range, _ in
             let traits = (attributes[.font] as? NSFont)?.fontDescriptor.symbolicTraits ?? []
-            var font = NSFont.systemFont(ofSize: size, weight: traits.contains(.bold) ? .semibold : .regular)
-            if traits.contains(.italic) {
-                font = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(.italic), size: size) ?? font
-            }
-            output.addAttribute(.font, value: font, range: range)
-            for key in [NSAttributedString.Key.underlineStyle, .strikethroughStyle] {
-                if let value = attributes[key] {
-                    output.addAttribute(key, value: value, range: range)
+            let font: NSFont =
+                switch (traits.contains(.bold), traits.contains(.italic)) {
+                case (true, true): boldItalicFont
+                case (true, false): boldFont
+                case (false, true): italicFont
+                case (false, false): regularFont
                 }
+            output.addAttribute(.font, value: font, range: range)
+            if let value = attributes[.underlineStyle] {
+                output.addAttribute(.underlineStyle, value: value, range: range)
+            }
+            if let value = attributes[.strikethroughStyle] {
+                output.addAttribute(.strikethroughStyle, value: value, range: range)
             }
         }
         return try? AttributedString(output, including: \.appKit)
@@ -607,24 +779,45 @@ final class PreviewLoader {
 }
 
 /// SH-12、D-95：ImageIO 读取和降采样，Core Image 输出限额位图并显式释放中间缓存。
-/// 避开 ImageIO 缩略图缩放路径中观测到的 CoreGraphics 栅格内存持续增长。
+/// 缩略图与大预览各自独立 actor，彻底脱离 MainActor 且互不阻塞；`CIContext` 惰性创建，闲置 30 秒后主动释放。
 private actor PreviewImageDecoder {
     static let thumbnails = PreviewImageDecoder(prioritizesInteraction: false)
     static let largePreviews = PreviewImageDecoder(prioritizesInteraction: true)
+
     private let prioritizesInteraction: Bool
-    private lazy var context = CIContext(
-        options: [.cacheIntermediates: false, .priorityRequestLow: !prioritizesInteraction])
+    private var context: CIContext?
 
     private init(prioritizesInteraction: Bool) {
         self.prioritizesInteraction = prioritizesInteraction
+    }
+
+    nonisolated static func releaseIdleContexts() {
+        Task(priority: .utility) {
+            await thumbnails.releaseContext()
+            await largePreviews.releaseContext()
+        }
+    }
+
+    private func releaseContext() {
+        context?.clearCaches()
+        context = nil
+    }
+
+    private func acquireContext() -> CIContext {
+        if let context { return context }
+        let created = CIContext(
+            options: [.cacheIntermediates: false, .priorityRequestLow: !prioritizesInteraction])
+        context = created
+        return created
     }
 
     func thumbnail(
         for item: Item, in database: AppDatabase, fileURL: URL?, maximumPixelSize: Int
     ) -> (CGImage, CGSize?)? {
         guard !Task.isCancelled else { return nil }
+        let context = acquireContext()
         let result = autoreleasepool {
-            decode(for: item, in: database, fileURL: fileURL, maximumPixelSize: maximumPixelSize)
+            decode(for: item, in: database, fileURL: fileURL, maximumPixelSize: maximumPixelSize, context: context)
         }
         context.clearCaches()
         return result
@@ -633,11 +826,13 @@ private actor PreviewImageDecoder {
     /// CB-27、D-105：富文本中的图片。返回降采样后的图片和原图按分辨率换算的显示尺寸（pt）。
     func image(from data: Data, maximumPixelSize: Int) -> (CGImage, CGSize)? {
         guard !Task.isCancelled else { return nil }
+        let context = acquireContext()
         let result = autoreleasepool { () -> (CGImage, CGSize)? in
             guard
                 let source = CGImageSourceCreateWithData(
                     data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                let (image, pixelSize) = decode(source, maximumPixelSize: maximumPixelSize), let pixelSize
+                let (image, pixelSize) = decode(source, maximumPixelSize: maximumPixelSize, context: context),
+                let pixelSize
             else { return nil }
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
             let dpi = (properties?[kCGImagePropertyDPIWidth] as? Double).flatMap { $0 > 0 ? $0 : nil } ?? 72
@@ -651,7 +846,7 @@ private actor PreviewImageDecoder {
     }
 
     private func decode(
-        for item: Item, in database: AppDatabase, fileURL: URL?, maximumPixelSize: Int
+        for item: Item, in database: AppDatabase, fileURL: URL?, maximumPixelSize: Int, context: CIContext
     ) -> (CGImage, CGSize?)? {
         guard !Task.isCancelled else { return nil }
         let source: CGImageSource?
@@ -670,10 +865,10 @@ private actor PreviewImageDecoder {
             return nil
         }
         guard let source else { return nil }
-        return decode(source, maximumPixelSize: maximumPixelSize)
+        return decode(source, maximumPixelSize: maximumPixelSize, context: context)
     }
 
-    private func decode(_ source: CGImageSource, maximumPixelSize: Int) -> (CGImage, CGSize?)? {
+    private func decode(_ source: CGImageSource, maximumPixelSize: Int, context: CIContext) -> (CGImage, CGSize?)? {
         guard !Task.isCancelled else { return nil }
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let width = properties?[kCGImagePropertyPixelWidth] as? Int
@@ -721,52 +916,368 @@ private actor PreviewImageDecoder {
     }
 }
 
-/// D-95：小规模、按最近使用顺序逐出的图片缓存。插入完成后持有的解码字节数不超过预算；
+/// 磁盘 LZ4 无损缩略图缓存（存于 `AppPaths.thumbnails`，受设置 → 存储管理与一键清理缓存管辖）：
+/// - 仅缓存非文件类图片条目（剪贴板图片及其钉住副本），以 `<hashPrefix>-<pixelSize>.wthumb` 命名；
+/// - 写盘与对账清理全部串行在同一 actor，写盘前后均按 `item.id` 重查数据库，彻底杜绝写盘与删除/标敏感竞态；
+/// - 对账清理按现存有效、未删除、非敏感条目的 `contentHash` 保留对应文件，其余及崩溃遗留 `.tmp` 全部删除。
+actor DiskThumbnailCache {
+    static let shared = DiskThumbnailCache()
+
+    struct Key: Sendable {
+        let contentHash: String
+        let filename: String
+    }
+
+    private nonisolated static let magic: UInt32 = 0x3148_5457  // "WTH1"
+    private nonisolated static let headerFieldCount = 11
+    private nonisolated static let headerByteCount = headerFieldCount * MemoryLayout<UInt32>.size
+    private nonisolated static let maxICCBytes = 2 * 1_024 * 1_024
+    private nonisolated static let maxDiskBytes: Int64 = 64 * 1_024 * 1_024
+    private nonisolated static let targetDiskBytes: Int64 = 48 * 1_024 * 1_024
+    private nonisolated static let touchInterval: TimeInterval = 3_600
+    private nonisolated static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    private var writesSincePrune = 0
+
+    nonisolated static func key(for item: Item, maximumPixelSize: Int) -> Key? {
+        guard !item.isFile, item.kind == .image, maximumPixelSize <= PreviewLoader.thumbnailPixelSize,
+            !item.isSensitive, item.deletedAt == nil,
+            let contentHash = item.contentHash, !contentHash.isEmpty
+        else { return nil }
+        return Key(contentHash: contentHash, filename: "\(hashPrefix(contentHash))-\(maximumPixelSize).wthumb")
+    }
+
+    nonisolated static func load(named filename: String, in directory: URL) -> (CGImage, CGSize?)? {
+        let url = directory.appending(path: filename)
+        guard let fileData = try? Data(contentsOf: url, options: .mappedIfSafe),
+            fileData.count > headerByteCount
+        else { return nil }
+        let decoded: (CGImage, CGSize?)? = fileData.withUnsafeBytes { raw -> (CGImage, CGSize?)? in
+            guard let base = raw.baseAddress else { return nil }
+            func field(_ index: Int) -> UInt32 {
+                UInt32(littleEndian: base.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self))
+            }
+            guard field(0) == magic else { return nil }
+            let width = Int(field(1))
+            let height = Int(field(2))
+            let origWidth = Int(field(3))
+            let origHeight = Int(field(4))
+            let bitsPerComponent = Int(field(5))
+            let bitsPerPixel = Int(field(6))
+            let bytesPerRow = Int(field(7))
+            let bitmapInfoRaw = field(8)
+            let iccLength = Int(field(9))
+            let uncompressedSize = Int(field(10))
+            guard width > 0, width <= 2_048, height > 0, height <= 2_048,
+                bitsPerComponent == 8 || bitsPerComponent == 16,
+                bitsPerPixel == 32 || bitsPerPixel == 64,
+                bytesPerRow >= width * (bitsPerPixel / 8),
+                uncompressedSize == bytesPerRow * height,
+                uncompressedSize <= 32 * 1_024 * 1_024,
+                iccLength >= 0, iccLength <= maxICCBytes,
+                headerByteCount + iccLength < fileData.count
+            else { return nil }
+
+            let colorSpace: CGColorSpace
+            if iccLength > 0 {
+                let iccSlice = Data(bytes: base.advanced(by: headerByteCount), count: iccLength)
+                colorSpace = CGColorSpace(iccData: iccSlice as CFData) ?? sRGBColorSpace
+            } else {
+                colorSpace = sRGBColorSpace
+            }
+
+            let compressedOffset = headerByteCount + iccLength
+            let compressedCount = fileData.count - compressedOffset
+            var pixels = Data(count: uncompressedSize)
+            let decodedCount = pixels.withUnsafeMutableBytes { dstRaw -> Int in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                let src = base.advanced(by: compressedOffset).assumingMemoryBound(to: UInt8.self)
+                return compression_decode_buffer(dst, uncompressedSize, src, compressedCount, nil, COMPRESSION_LZ4)
+            }
+            guard decodedCount == uncompressedSize,
+                let provider = CGDataProvider(data: pixels as CFData),
+                let image = CGImage(
+                    width: width, height: height, bitsPerComponent: bitsPerComponent, bitsPerPixel: bitsPerPixel,
+                    bytesPerRow: bytesPerRow, space: colorSpace, bitmapInfo: CGBitmapInfo(rawValue: bitmapInfoRaw),
+                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            else { return nil }
+
+            let pixelSize: CGSize? =
+                (origWidth > 0 && origHeight > 0) ? CGSize(width: origWidth, height: origHeight) : nil
+            return (image, pixelSize)
+        }
+        if decoded != nil {
+            // 超过 1 小时未更新修改时间时刷新一次，使容量淘汰近似 LRU 而非 FIFO。
+            if let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate,
+                Date.now.timeIntervalSince(modified) > touchInterval
+            {
+                try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: url.path)
+            }
+        }
+        return decoded
+    }
+
+    func store(
+        itemID: Item.ID, key: Key, image: CGImage, pixelSize: CGSize?,
+        in directory: URL, database: AppDatabase
+    ) {
+        // CB-15、D-36：写盘前核对条目仍有效、未删除、非敏感且内容哈希一致。
+        guard (try? database.isImageEligibleForDiskThumbnail(id: itemID, contentHash: key.contentHash)) == true else {
+            return
+        }
+        guard let provider = image.dataProvider, let pixelCFData = provider.data else { return }
+        let pixelData = pixelCFData as Data
+        let uncompressedSize = image.bytesPerRow * image.height
+        guard uncompressedSize > 0, uncompressedSize <= 32 * 1_024 * 1_024, pixelData.count >= uncompressedSize else {
+            return
+        }
+
+        let iccData: Data
+        if let space = image.colorSpace, space.name != CGColorSpace.sRGB, let icc = space.copyICCData() {
+            let rawICC = icc as Data
+            // 超过读取上限的 ICC 直接跳过写盘，避免写入无法读回的缓存文件。
+            guard rawICC.count <= Self.maxICCBytes else { return }
+            iccData = rawICC
+        } else {
+            iccData = Data()
+        }
+
+        // LZ4 最坏情况下输出不超过输入 + 少量头，额外留 1/16 + 64 字节余量。
+        let dstCapacity = uncompressedSize + (uncompressedSize / 16) + 64
+        var compressed = Data(count: dstCapacity)
+        let compressedCount = pixelData.withUnsafeBytes { srcRaw -> Int in
+            guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            return compressed.withUnsafeMutableBytes { dstRaw -> Int in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                return compression_encode_buffer(dst, dstCapacity, src, uncompressedSize, nil, COMPRESSION_LZ4)
+            }
+        }
+        guard compressedCount > 0 else { return }
+        compressed.count = compressedCount
+
+        var payload = Data(capacity: Self.headerByteCount + iccData.count + compressedCount)
+        let header: [UInt32] = [
+            Self.magic,
+            UInt32(image.width),
+            UInt32(image.height),
+            UInt32(max(0, Int(pixelSize?.width ?? 0))),
+            UInt32(max(0, Int(pixelSize?.height ?? 0))),
+            UInt32(image.bitsPerComponent),
+            UInt32(image.bitsPerPixel),
+            UInt32(image.bytesPerRow),
+            image.bitmapInfo.rawValue,
+            UInt32(iccData.count),
+            UInt32(uncompressedSize),
+        ]
+        for value in header {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { payload.append(contentsOf: $0) }
+        }
+        payload.append(iccData)
+        payload.append(compressed)
+
+        let manager = FileManager.default
+        try? manager.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        let target = directory.appending(path: key.filename)
+        let temp = directory.appending(path: ".\(UUID().uuidString).tmp")
+        guard manager.createFile(atPath: temp.path, contents: payload, attributes: [.posixPermissions: 0o600]) else {
+            return
+        }
+        if rename(temp.path, target.path) != 0 {
+            try? manager.removeItem(at: temp)
+            return
+        }
+        // 落盘后再次核对：若编码/写盘期间条目被删除或标为敏感，立即删除刚写出的文件。
+        if (try? database.isImageEligibleForDiskThumbnail(id: itemID, contentHash: key.contentHash)) != true {
+            try? manager.removeItem(at: target)
+            return
+        }
+
+        writesSincePrune += 1
+        if writesSincePrune >= 32 {
+            writesSincePrune = 0
+            pruneIfNeeded(in: directory)
+        }
+    }
+
+    /// 对账式清理：按现存未删除、非敏感图片条目的 `contentHash` 保留对应 `.wthumb`，其余文件与遗留 `.tmp` 全部移除，
+    /// 并同步执行 64 MiB 容量上限淘汰。
+    func reconcile(in directory: URL, database: AppDatabase) {
+        let manager = FileManager.default
+        guard
+            let entries = try? manager.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]),
+            !entries.isEmpty
+        else { return }
+        guard let activeHashes = try? database.activeImageContentHashes() else { return }
+        let keepPrefixes = Set(activeHashes.map(Self.hashPrefix))
+        var total: Int64 = 0
+        var kept: [(url: URL, size: Int64, modified: Date)] = []
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name.hasSuffix(".tmp") {
+                try? manager.removeItem(at: entry)
+                continue
+            }
+            guard name.hasSuffix(".wthumb"),
+                let separator = name.firstIndex(of: "-"),
+                keepPrefixes.contains(String(name[..<separator]))
+            else {
+                if name.hasSuffix(".wthumb") {
+                    try? manager.removeItem(at: entry)
+                }
+                continue
+            }
+            let values = try? entry.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            let modified = values?.contentModificationDate ?? .distantPast
+            total += size
+            kept.append((entry, size, modified))
+        }
+        evictIfOverBudget(kept, total: total, manager: manager)
+    }
+
+    private func pruneIfNeeded(in directory: URL) {
+        let manager = FileManager.default
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let entries = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else {
+            return
+        }
+        var total: Int64 = 0
+        var files: [(url: URL, size: Int64, modified: Date)] = []
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name.hasSuffix(".tmp") {
+                // 只清掉超过 5 分钟的遗留临时文件，不误删正在写入的文件。
+                if let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate,
+                    Date.now.timeIntervalSince(modified) > 300
+                {
+                    try? manager.removeItem(at: entry)
+                }
+                continue
+            }
+            guard name.hasSuffix(".wthumb") else { continue }
+            let values = try? entry.resourceValues(forKeys: Set(keys))
+            let size = Int64(values?.fileSize ?? 0)
+            let modified = values?.contentModificationDate ?? .distantPast
+            total += size
+            files.append((entry, size, modified))
+        }
+        evictIfOverBudget(files, total: total, manager: manager)
+    }
+
+    private func evictIfOverBudget(
+        _ files: [(url: URL, size: Int64, modified: Date)], total: Int64, manager: FileManager
+    ) {
+        guard total > Self.maxDiskBytes else { return }
+        var remaining = total
+        for file in files.sorted(by: { $0.modified < $1.modified }) {
+            guard remaining > Self.targetDiskBytes else { break }
+            try? manager.removeItem(at: file.url)
+            remaining -= file.size
+        }
+    }
+
+    nonisolated static func hashPrefix(_ contentHash: String) -> String {
+        let digest = SHA256.hash(data: Data("clip:\(contentHash)".utf8))
+        return String(ContentFingerprint.hex(digest).prefix(32))
+    }
+}
+
+/// D-95：O(1) 双向链表 LRU 图片缓存。插入完成后持有的解码字节数不超过预算；
 /// 可见视图和正在解码的任务另有持有，不把这里的预算表述为整个进程的内存上限。
 private final class ImageCache {
-    private struct Entry {
+    private final class Node {
+        let key: String
         let image: PreviewLoader.Image
-        var lastUse: UInt64
+        weak var prev: Node?
+        var next: Node?
+
+        init(key: String, image: PreviewLoader.Image) {
+            self.key = key
+            self.image = image
+        }
     }
 
     private let byteLimit: Int
     private let countLimit: Int
-    private var entries: [String: Entry] = [:]
+    private var nodes: [String: Node] = [:]
+    private var head: Node?
+    private var tail: Node?
     private var bytes = 0
-    private var clock: UInt64 = 0
 
     init(byteLimit: Int, countLimit: Int) {
         self.byteLimit = byteLimit
         self.countLimit = countLimit
     }
 
-    var statistics: PreviewLoader.CacheStatistics { .init(bytes: bytes, count: entries.count) }
+    var statistics: PreviewLoader.CacheStatistics { .init(bytes: bytes, count: nodes.count) }
 
     func image(for key: String) -> PreviewLoader.Image? {
-        guard var entry = entries[key] else { return nil }
-        clock &+= 1
-        entry.lastUse = clock
-        entries[key] = entry
-        return entry.image
+        guard let node = nodes[key] else { return nil }
+        moveToHead(node)
+        return node.image
     }
 
     func insert(_ image: PreviewLoader.Image, for key: String) {
-        if let old = entries.removeValue(forKey: key) { bytes -= old.image.decodedByteCount }
+        if let old = nodes.removeValue(forKey: key) {
+            bytes -= old.image.decodedByteCount
+            unlink(old)
+        }
         let cost = image.decodedByteCount
         guard cost > 0, cost <= byteLimit else { return }
-        while bytes > byteLimit - cost || entries.count >= countLimit {
-            guard let oldest = entries.min(by: { $0.value.lastUse < $1.value.lastUse }) else { break }
-            bytes -= oldest.value.image.decodedByteCount
-            entries.removeValue(forKey: oldest.key)
+        while bytes > byteLimit - cost || nodes.count >= countLimit {
+            guard let oldest = tail else { break }
+            bytes -= oldest.image.decodedByteCount
+            nodes.removeValue(forKey: oldest.key)
+            unlink(oldest)
         }
-        clock &+= 1
-        entries[key] = Entry(image: image, lastUse: clock)
+        let node = Node(key: key, image: image)
+        nodes[key] = node
+        insertAtHead(node)
         bytes += cost
     }
 
     func removeAll() {
-        entries.removeAll()
+        var current = head
+        while let node = current {
+            let next = node.next
+            node.prev = nil
+            node.next = nil
+            current = next
+        }
+        head = nil
+        tail = nil
+        nodes.removeAll()
         bytes = 0
+    }
+
+    private func insertAtHead(_ node: Node) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil { tail = node }
+    }
+
+    private func moveToHead(_ node: Node) {
+        guard head !== node else { return }
+        unlink(node)
+        insertAtHead(node)
+    }
+
+    private func unlink(_ node: Node) {
+        let prev = node.prev
+        let next = node.next
+        if let prev { prev.next = next } else { head = next }
+        if let next { next.prev = prev } else { tail = prev }
+        node.prev = nil
+        node.next = nil
     }
 }
 

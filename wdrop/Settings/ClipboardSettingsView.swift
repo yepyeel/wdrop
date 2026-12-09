@@ -30,6 +30,7 @@ struct ClipboardSettingsView: View {
 
     let database: AppDatabase
     let recorder: ClipboardRecorder
+    var onCleared: () -> Void = {}
 
     @AppStorage(Preferences.Key.recordsClipboard) private var recordsClipboard = true
     @AppStorage(Preferences.Key.clipboardRetentionDays) private var retentionDays = 30
@@ -155,8 +156,9 @@ struct ClipboardSettingsView: View {
         Task {
             defer { isClearing = false }
             do {
-                // CB-13、CB-17：一并清除等待保存的内容，不能在清空后又重新出现。
+                // CB-13、CB-17：一并清除等待保存的内容和剪贴板磁盘缩略图缓存，不能在清空后残留。
                 try await recorder.clearHistory(since: startDate)
+                onCleared()
                 historySize = try database.clipboardHistorySize()
             } catch {
                 Self.logger.error("clear history failed: \(error.localizedDescription, privacy: .public)")

@@ -232,6 +232,7 @@ private struct DecisionModelSection: View {
         guard !key.isEmpty else { return }
         do {
             try controller.keyStore.save(key, for: provider)
+            controller.invalidateCachedKey(for: provider)
             savedKey = key
             draftKey = ""
             isEditingKey = false
@@ -244,6 +245,7 @@ private struct DecisionModelSection: View {
 
     private func removeKey() {
         try? controller.keyStore.delete(for: provider)
+        controller.invalidateCachedKey(for: provider)
         savedKey = nil
         didChangeConfiguration()
     }

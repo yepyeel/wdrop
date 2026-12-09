@@ -9,11 +9,13 @@ extension EnvironmentValues {
 
 extension SearchHighlight {
     /// 和系统「查找」一样的黄色底、黑色字，浅色和深色模式下都清楚。
-    private static let background = Color(nsColor: .findHighlightColor)
+    private nonisolated static let background = Color(nsColor: .findHighlightColor)
 
-    func highlighting(_ text: String) -> AttributedString {
+    nonisolated func highlighting(_ text: String) -> AttributedString {
+        let matched = ranges(in: text)
         var attributed = AttributedString(text)
-        for range in ranges(in: text) {
+        guard !matched.isEmpty else { return attributed }
+        for range in matched {
             guard let range = Range(range, in: attributed) else { continue }
             Self.mark(&attributed[range])
         }
@@ -21,15 +23,17 @@ extension SearchHighlight {
     }
 
     /// 富文本预览：保留原有的样式，只给匹配的部分加上高亮。
-    func highlighting(_ text: AttributedString) -> AttributedString {
+    nonisolated func highlighting(_ text: AttributedString) -> AttributedString {
+        let matched = ranges(in: text)
+        guard !matched.isEmpty else { return text }
         var text = text
-        for range in ranges(in: text) {
+        for range in matched {
             Self.mark(&text[range])
         }
         return text
     }
 
-    private static func mark(_ text: inout AttributedSubstring) {
+    private nonisolated static func mark(_ text: inout AttributedSubstring) {
         text.swiftUI.backgroundColor = background
         text.swiftUI.foregroundColor = .black
     }

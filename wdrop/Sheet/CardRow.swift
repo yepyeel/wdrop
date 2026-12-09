@@ -35,7 +35,7 @@ struct CardRow: View {
                 LazyHStack(spacing: 12) {
                     ForEach(Array(cards.displayedItems.enumerated()), id: \.element.id) { index, item in
                         ItemCard(
-                            item: item, isSelected: cards.selectedIDs.contains(item.id),
+                            item: item, isSelected: cards.isSelected(item.id),
                             number: isCommandHeld && index < 9 ? index + 1 : nil,
                             selectionOrder: cards.selectionOrder(of: item.id), previews: cards.previews,
                             isTextTruncated: cards.isTextTruncated(for: item.id),
@@ -48,10 +48,10 @@ struct CardRow: View {
                         .contextMenu {
                             menu(for: item).labelStyle(.titleAndIcon)
                         }
-                        // SH-24：悬停时显示快捷按钮，作用于和右键菜单相同的卡片
+                        // SH-24：悬停时才按需计算目标条目，避免每次重绘为所有卡片构建选区数组。
                         .modifier(
                             QuickActions(
-                                items: targets(for: item), isRecentlyDeleted: isRecentlyDeleted,
+                                targets: { targets(for: item) }, isRecentlyDeleted: isRecentlyDeleted,
                                 perform: cards.perform
                             ) {
                                 menu(for: item)
@@ -78,7 +78,7 @@ struct CardRow: View {
                 // SH-27：只有增删卡片时才有动画；换位（CB-24 移到最前、再次复制）直接到新位置（D-68），所以比较集合而不是数组
                 .animation(
                     reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.3),
-                    value: Set(cards.displayedItems.map(\.id)))
+                    value: cards.displayedIDSet)
             }
             .scrollIndicators(.never)
             .onGeometryChange(for: CGRect.self) { proxy in
@@ -112,12 +112,12 @@ struct CardRow: View {
 
     /// 在多选的卡片上操作时，作用于全部选中的卡片（PRD-01 §6.3）。
     private func targets(for item: Item) -> [Item] {
-        cards.isMultipleSelection && cards.selectedIDs.contains(item.id) ? cards.selectedItems : [item]
+        cards.isMultipleSelection && cards.isSelected(item.id) ? cards.selectedItems : [item]
     }
 
     /// 右键菜单（SH-25），也是快捷按钮中的「更多」（SH-24）。
     @ViewBuilder private func menu(for item: Item) -> some View {
-        if cards.isMultipleSelection, cards.selectedIDs.contains(item.id) {
+        if cards.isMultipleSelection, cards.isSelected(item.id) {
             MultipleCardMenu(
                 items: cards.selectedItems, isRecentlyDeleted: isRecentlyDeleted,
                 collections: collections.collections, currentCollection: currentCollection
@@ -149,7 +149,7 @@ private struct QuickActions<Menu: View>: ViewModifier {
         Color(light: NSColor(white: 0.97, alpha: 0.94), dark: NSColor(white: 0.24, alpha: 0.94))
     }
 
-    let items: [Item]
+    let targets: () -> [Item]
     let isRecentlyDeleted: Bool
     let perform: (ItemCommand) -> Void
     @ViewBuilder let menu: () -> Menu
@@ -176,7 +176,7 @@ private struct QuickActions<Menu: View>: ViewModifier {
             .onHover(perform: setHovering)
             .overlay(alignment: .topTrailing) {
                 if isHovering {
-                    buttons
+                    buttons(for: targets())
                         .onHover(perform: setHovering)
                         // 放在卡片头部下面，不挡住来源 App 和时间
                         .padding(.top, ItemCard.headerHeight + 6)
@@ -188,18 +188,18 @@ private struct QuickActions<Menu: View>: ViewModifier {
     }
 
     /// U-03：单张失效引用文件直接提供一步「重新定位」，不再深埋三级菜单。
-    private var missingReferenceItem: Item? {
+    private func missingReferenceItem(in items: [Item]) -> Item? {
         guard !isRecentlyDeleted, items.count == 1, let first = items.first,
             first.storage == .reference, first.health == .missing, !first.isStack
         else { return nil }
         return first
     }
 
-    private var buttons: some View {
+    private func buttons(for items: [Item]) -> some View {
         HStack(spacing: 2) {
             if isRecentlyDeleted {
                 button("Restore", systemImage: "arrow.uturn.backward") { perform(.restore(items)) }
-            } else if let missing = missingReferenceItem {
+            } else if let missing = missingReferenceItem(in: items) {
                 Button {
                     perform(.relocate(missing))
                 } label: {

@@ -61,7 +61,9 @@ final class SheetCards {
         }
     }
 
-    private(set) var items: [Item] = []
+    private(set) var items: [Item] = [] {
+        didSet { rebuildDisplayedIndex() }
+    }
     private var truncatedTextIDs: Set<Item.ID> = []
     /// SH-11：闲置释放后停止观察，重新打开时从数据库加载。
     private(set) var isSuspended = false
@@ -73,10 +75,18 @@ final class SheetCards {
     /// SE-06：当前结果的卡片上高亮的搜索词，和结果一起更新。
     private(set) var highlight: SearchHighlight?
     /// SH-20、ST-13：点击堆后显示其子卡片，返回后仍保留整堆的选择和拖出入口。
-    private(set) var expandedStack: Item?
-    private(set) var stackFiles: [Item] = []
+    private(set) var expandedStack: Item? {
+        didSet { rebuildDisplayedIndex() }
+    }
+    private(set) var stackFiles: [Item] = [] {
+        didSet { rebuildDisplayedIndex() }
+    }
     @ObservationIgnored private var stackObservation: Task<Void, Never>?
     var displayedItems: [Item] { expandedStack == nil ? items : stackFiles }
+    /// 缓存当前展示项的 ID 集合和 O(1) 查找索引，避免每次重绘和按键都线性扫描或重建字典。
+    private(set) var displayedIDSet: Set<Item.ID> = []
+    @ObservationIgnored private var displayedByID: [Item.ID: Item] = [:]
+    @ObservationIgnored private var displayedIndexByID: [Item.ID: Int] = [:]
     /// SH-26：卡片尺寸，每次弹出 Sheet 时按设置更新。
     var cardSize = CardSize.medium
     /// 筛选菜单的选择，由筛选按钮修改。
@@ -86,7 +96,11 @@ final class SheetCards {
     /// 当前的卡片：有卡片时总有一张，← / → 从它开始移动，空格预览它。多选时是最后选中的一张。
     private(set) var selection: Item.ID?
     /// 选中的全部卡片，按选择的顺序排列，包括当前的卡片（PRD-01 §6.3）。↩ 粘贴的就是它们。
-    private(set) var selectedIDs: [Item.ID] = []
+    private(set) var selectedIDs: [Item.ID] = [] {
+        didSet { rebuildSelectionIndex() }
+    }
+    @ObservationIgnored private var selectedIDSet: Set<Item.ID> = []
+    @ObservationIgnored private var selectionOrderByID: [Item.ID: Int] = [:]
     /// ⇧ 扩展多选的起点（PRD-01 §6.3）：最近一次单击或 ⌘ 点击的卡片。
     @ObservationIgnored private var anchor: Item.ID?
     /// 设定起点时已经选中的其他卡片，⇧ 扩展时保留。
@@ -129,6 +143,7 @@ final class SheetCards {
         anchorBase = []
         cardFrames = [:]
         cardViewport = nil
+        TextPreviewContent.clearCache()
     }
 
     func resume() {
@@ -139,14 +154,52 @@ final class SheetCards {
         truncatedTextIDs.contains(id)
     }
 
+    private func rebuildDisplayedIndex() {
+        let current = displayedItems
+        var byID: [Item.ID: Item] = Dictionary(minimumCapacity: current.count)
+        var indexByID: [Item.ID: Int] = Dictionary(minimumCapacity: current.count)
+        var idSet = Set<Item.ID>(minimumCapacity: current.count)
+        for (index, item) in current.enumerated() {
+            if byID[item.id] == nil {
+                byID[item.id] = item
+                indexByID[item.id] = index
+            }
+            idSet.insert(item.id)
+        }
+        displayedByID = byID
+        displayedIndexByID = indexByID
+        if displayedIDSet != idSet {
+            displayedIDSet = idSet
+        }
+    }
+
+    private func rebuildSelectionIndex() {
+        selectedIDSet = Set(selectedIDs)
+        if selectedIDs.count > 1 {
+            var order: [Item.ID: Int] = Dictionary(minimumCapacity: selectedIDs.count)
+            for (index, id) in selectedIDs.enumerated() {
+                order[id] = index + 1
+            }
+            selectionOrderByID = order
+        } else if !selectionOrderByID.isEmpty {
+            selectionOrderByID = [:]
+        }
+    }
+
     var selectedItem: Item? {
-        displayedItems.first { $0.id == selection }
+        _ = displayedItems
+        return selection.flatMap { displayedByID[$0] }
     }
 
     /// 选中的条目，按选择的顺序（CB-25）。
     var selectedItems: [Item] {
-        let items = Dictionary(displayedItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return selectedIDs.compactMap { items[$0] }
+        _ = displayedItems
+        return selectedIDs.compactMap { displayedByID[$0] }
+    }
+
+    func isSelected(_ id: Item.ID) -> Bool {
+        _ = selectedIDs
+        return selectedIDSet.contains(id)
     }
 
     /// PRD-01 §6.3：选中了不止一张卡片。
@@ -154,8 +207,8 @@ final class SheetCards {
 
     /// U-02、PRD-01 §6.3：多选时按实际粘贴顺序编号，从 1 开始。
     func selectionOrder(of id: Item.ID) -> Int? {
-        guard isMultipleSelection, let index = selectedIDs.firstIndex(of: id) else { return nil }
-        return index + 1
+        _ = selectedIDs
+        return selectionOrderByID[id]
     }
 
     func clearMultipleSelection() {
@@ -262,8 +315,10 @@ final class SheetCards {
 
     /// PRD-01 §11：新条目到来时保持选择；删除后只移除失效的选择。
     private func reconcileSelection() {
-        let ids = Set(displayedItems.map(\.id))
-        selectedIDs.removeAll { !ids.contains($0) }
+        let ids = displayedIDSet
+        if selectedIDs.contains(where: { !ids.contains($0) }) {
+            selectedIDs.removeAll { !ids.contains($0) }
+        }
         if let selection, !ids.contains(selection) { self.selection = selectedIDs.last }
         if selection == nil { selectFirst() }
     }
@@ -325,7 +380,7 @@ final class SheetCards {
             toggleSelection(id)
         } else if modifiers.contains(.shift) {
             extendSelection(to: id)
-        } else if expandedStack == nil, let item = items.first(where: { $0.id == id }), item.isStack,
+        } else if expandedStack == nil, let item = displayedByID[id], item.isStack,
             item.deletedAt == nil
         {
             expandStack(item)
@@ -351,14 +406,15 @@ final class SheetCards {
     /// ⇧ 点击、⇧← / ⇧→：选中从起点到这一张之间的卡片，按从起点出发的顺序排在之前选中的卡片后面。
     func extendSelection(to id: Item.ID) {
         let items = displayedItems
-        guard let anchor, let start = items.firstIndex(where: { $0.id == anchor }),
-            let end = items.firstIndex(where: { $0.id == id })
+        guard let anchor, let start = displayedIndexByID[anchor],
+            let end = displayedIndexByID[id]
         else {
             select(id)
             return
         }
         let range = stride(from: start, through: end, by: start <= end ? 1 : -1).map { items[$0].id }
-        selectedIDs = anchorBase.filter { !range.contains($0) } + range
+        let rangeSet = Set(range)
+        selectedIDs = anchorBase.filter { !rangeSet.contains($0) } + range
         selection = id
     }
 
@@ -375,7 +431,7 @@ final class SheetCards {
     /// ← / →：选择上一张 / 下一张，到头后停住。`extending` 为 true 时（⇧← / ⇧→）扩展多选。
     func moveSelection(by offset: Int, extending: Bool = false) {
         let items = displayedItems
-        guard let index = items.firstIndex(where: { $0.id == selection }) else {
+        guard let selection, let index = displayedIndexByID[selection] else {
             selectFirst()
             return
         }

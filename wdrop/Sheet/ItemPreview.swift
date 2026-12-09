@@ -107,10 +107,24 @@ private struct SearchableTextPreview: View {
                 searchedPreview = nil
                 return
             }
+            // 常见情况匹配已在预览前缀的可见行数内，不必再从数据库读整篇长文。
+            if TextPreviewContent.hasVisibleMatch(
+                in: request.prefix, richText: request.richText, highlight: request.highlight, cardSize: request.size)
+            {
+                searchedPreview = nil
+                return
+            }
+            let database = previews.database
+            let itemID = item.id
+            // 先在后台线程读取可能超长的全文，再回到主线程执行 TextKit 排版（NSLayoutManager 要求主线程）。
+            let fullText = await Task.detached(priority: .userInitiated) {
+                try? database.item(id: itemID)?.searchText
+            }.value
+            guard !Task.isCancelled else { return }
             let text = TextPreviewContent.make(
                 text: request.prefix, richText: request.richText, highlight: request.highlight, cardSize: request.size
             ) {
-                try? previews.database.item(id: item.id)?.searchText
+                fullText
             }
             searchedPreview = (request, text)
         }
@@ -211,13 +225,25 @@ private struct LinkPreview: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(12)
-        // SH-20、CB-09：显示长网址时补读末尾，获取完成后重新读取图标。
+        // SH-20、CB-09：显示长网址时在后台补读末尾与网站图标，避免主线程同步查询 SQLite。
         .task(id: request) {
             let request = request
-            let fullURL = request.isTruncated ? (try? previews.database.item(id: item.id)?.searchText) : nil
+            let fullURL: String?
+            if request.isTruncated {
+                let database = previews.database
+                let itemID = item.id
+                fullURL = await Task.detached(priority: .userInitiated) {
+                    try? database.item(id: itemID)?.searchText
+                }.value
+                guard !Task.isCancelled else { return }
+            } else {
+                fullURL = nil
+            }
             loadedURL = fullURL.map { (request, $0) }
-            icon = URLComponents(string: fullURL ?? request.prefix)?.host.flatMap {
-                previews.siteIcon(for: $0.lowercased())
+            if let host = URLComponents(string: fullURL ?? request.prefix)?.host?.lowercased() {
+                icon = await previews.siteIconAsync(for: host)
+            } else {
+                icon = nil
             }
         }
     }
@@ -309,31 +335,31 @@ private struct ImagePreview: View {
     }
 }
 
-/// 图片后面的棋盘格：铺满整个预览区，留白和图片的透明部分都显示它。
+/// 图片后面的棋盘格：预渲染 12×12 重复纹理单次 GPU 平铺，替代每张卡片 400+ 矩形的 Canvas 矢量路径绘制。
 private struct TransparencyGrid: View {
     private static let cell: CGFloat = 6
-    private static let light = Color(light: .white, dark: NSColor(white: 0.30, alpha: 1))
-    private static let dark = Color(light: NSColor(white: 0.88, alpha: 1), dark: NSColor(white: 0.22, alpha: 1))
+    private static let lightTile = makeTile(light: .white, dark: NSColor(white: 0.88, alpha: 1))
+    private static let darkTile = makeTile(
+        light: NSColor(white: 0.30, alpha: 1), dark: NSColor(white: 0.22, alpha: 1))
+
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Canvas { context, size in
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Self.light))
-            // 深色的格子合成一条路径，一次画完
-            var path = Path()
-            let columns = Int((size.width / Self.cell).rounded(.up))
-            let rows = Int((size.height / Self.cell).rounded(.up))
-            for row in 0..<rows {
-                for column in stride(from: row % 2, to: columns, by: 2) {
-                    path.addRect(
-                        CGRect(
-                            x: CGFloat(column) * Self.cell, y: CGFloat(row) * Self.cell, width: Self.cell,
-                            height: Self.cell))
-                }
-            }
-            context.clip(to: Path(CGRect(origin: .zero, size: size)))
-            context.fill(path, with: .color(Self.dark))
+        Rectangle()
+            .fill(ImagePaint(image: Image(nsImage: colorScheme == .dark ? Self.darkTile : Self.lightTile)))
+            .accessibilityHidden(true)
+    }
+
+    private static func makeTile(light: NSColor, dark: NSColor) -> NSImage {
+        let side = cell * 2
+        return NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            light.setFill()
+            rect.fill()
+            dark.setFill()
+            NSRect(x: 0, y: 0, width: cell, height: cell).fill()
+            NSRect(x: cell, y: cell, width: cell, height: cell).fill()
+            return true
         }
-        .accessibilityHidden(true)
     }
 }
 
@@ -341,11 +367,29 @@ private struct TransparencyGrid: View {
 
 /// Quick Look 缩略图和文件名；堆显示叠放的缩略图和文件数量（SH-20）。
 private struct FilePreview: View {
+    private struct PreviewKey: Equatable {
+        let id: Item.ID
+        let isStack: Bool
+        let contentHash: String?
+        let blobHash: String?
+        let lastKnownPath: String?
+        let title: String
+        let byteSize: Int64?
+        let searchText: String
+    }
+
     let item: Item
     let previews: PreviewLoader
     @State private var image: NSImage?
     @State private var fileCount: Int?
     @Environment(\.cardSize) private var cardSize
+
+    private var previewKey: PreviewKey {
+        PreviewKey(
+            id: item.id, isStack: item.isStack, contentHash: item.contentHash,
+            blobHash: item.blobHash, lastKnownPath: item.lastKnownPath, title: item.title,
+            byteSize: item.byteSize, searchText: item.searchText)
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -369,14 +413,22 @@ private struct FilePreview: View {
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: item) {
+        .task(id: previewKey) {
             fileCount = nil
-            if let files = try? previews.database.files(in: item), !files.isEmpty {
-                fileCount = files.count
-                image = await previews.image(for: files[0])?.image
-            } else {
-                image = await previews.image(for: item)?.image
+            if item.isStack {
+                let database = previews.database
+                let itemID = item.id
+                let info = await Task.detached(priority: .userInitiated) {
+                    try? database.stackPreviewInfo(of: itemID)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let info, info.count > 0 {
+                    fileCount = info.count
+                    image = await previews.image(for: info.firstFile)?.image
+                    return
+                }
             }
+            image = await previews.image(for: item)?.image
         }
     }
 

@@ -55,6 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 self?.sheetController?.releaseIdleContent()
                 self?.managementWindowController?.releaseIdleContent()
                 self?.sheetController?.cards.previews.releaseIdleCaches()
+                self?.collections?.suspendIdleMemberships()
+                self?.services?.database.releaseIdleMemory()
             })
         self.idleMemory = idleMemory
         let agentAccess = services.agentAccess
