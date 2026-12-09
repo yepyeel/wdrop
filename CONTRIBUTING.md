@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **wdrop**!
 
 ## Development Setup
 
-1. Clone the repository and open `wdrop.xcodeproj` in Xcode 26 or later (Swift 6.2+). The app itself runs on macOS 14+.
+1. Clone the repository and open `wdrop.xcodeproj` in Xcode 26.6 or later. CI and releases build with Xcode 26.6, so that is the oldest toolchain we verify. The app itself runs on macOS 14+.
 2. Out of the box, the project uses ad-hoc signing (`Config/Base.xcconfig`) so you can build and run immediately.
 3. Optional: copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and add your `DEVELOPMENT_TEAM` if you want macOS TCC permissions (Accessibility, Pasteboard) to persist across rebuilds.
 
@@ -13,9 +13,11 @@ Thank you for your interest in contributing to **wdrop**!
 ## Code Guidelines
 
 - **Localization:** User-facing strings live in `wdrop/Localizable.xcstrings` (and `wdrop/ServicesMenu.xcstrings` for Finder Services) with both **English** and **Simplified Chinese** translations.
-- **Formatting:** Format Swift files with Apple's `swift format` before submitting a PR:
+- **Formatting:** Format Swift files with Apple's `swift format` before submitting a PR. CI fails on any formatting issue:
   ```bash
-  swift format -i -r wdrop wdrop-mcp Packages/wdropkit/Package.swift Packages/wdropkit/Sources Packages/wdropkit/Tests
+  swift format -i -r wdrop wdrop-mcp Packages/wdropkit/Package.swift Packages/wdropkit/Sources Packages/wdropkit/Tests Scripts
+  # Same check as CI
+  swift format lint --strict -r wdrop wdrop-mcp Packages/wdropkit/Package.swift Packages/wdropkit/Sources Packages/wdropkit/Tests Scripts
   ```
 - **macOS 14 Support:** The deployment target is macOS 14. Wrap macOS 26-only UI (Liquid Glass, `WindowDragGesture`, new toolbar APIs, …) in `if #available(macOS 26, *), !LegacyUI.isForced` and give macOS 14 and 15 a fallback (see `wdrop/Shared/LegacyUI.swift`). To preview the fallback on a newer Mac, run `defaults write com.yepyeel.wdrop.dev debug.forcesLegacyUI -bool YES` and relaunch the Debug build.
 - **No Unnecessary Dependencies:** Keep third-party dependencies minimal; open an issue to discuss before adding any new dependency.
@@ -30,14 +32,16 @@ swift test --package-path Packages/wdropkit
 # Build isolation check
 bash Scripts/test-build-isolation.sh
 
-# Full Xcode test suite
+# The same wdropkit test targets, run through Xcode (what ⌘U runs)
 xcodebuild -project wdrop.xcodeproj -scheme wdrop \
   -destination "platform=macOS,arch=$(uname -m)" \
   -derivedDataPath .build/xcode test
 ```
 
+The UI regression suites in `Scripts/RegressionTests/` are not part of either command, and CI does not run them. Each has its own runner, such as `bash Scripts/test-sheet-focus.sh`. Most of them open real windows for a moment. If your change touches the UI they cover, run the matching script.
+
 ## Submitting a Pull Request
 
 1. Fork the repository and create a feature/fix branch from `main`.
 2. Keep changes focused and include tests for logic changes in `Packages/wdropkit/Tests` (or `Scripts/RegressionTests/`).
-3. Verify formatting and tests pass locally before opening a PR.
+3. Verify formatting and tests pass locally before opening a PR. `main` only accepts pull requests whose `checks`, `build-and-test` and `release-build` CI jobs pass. `release-build` compiles the optimized Release configuration.
