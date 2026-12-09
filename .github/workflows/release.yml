@@ -251,6 +251,75 @@ jobs:
             git -C "$PAGES_DIR" push origin gh-pages
           fi
 
+      - name: Notify Kettu on failure
+        if: failure()
+        continue-on-error: true
+        env:
+          KETTU_WEBHOOK_URL: ${{ secrets.KETTU_WEBHOOK_URL }}
+          KETTU_WEBHOOK_SECRET: ${{ secrets.KETTU_WEBHOOK_SECRET }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import sys
+          import urllib.request
+          import uuid
+
+          url = os.environ.get("KETTU_WEBHOOK_URL", "").strip()
+          if not url:
+              print("Skipping Kettu failure notification (KETTU_WEBHOOK_URL not configured).")
+              sys.exit(0)
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "0")
+          run_number = os.environ.get("GITHUB_RUN_NUMBER", "0")
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          head_branch = os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME", "")
+
+          workflow_run = {
+              "id": int(run_id or "0"),
+              "run_number": int(run_number or "0"),
+              "name": os.environ.get("GITHUB_WORKFLOW", ""),
+              "event": os.environ.get("GITHUB_EVENT_NAME", ""),
+              "status": "completed",
+              "conclusion": "failure",
+              "head_branch": head_branch,
+              "head_sha": os.environ.get("GITHUB_SHA", ""),
+              "actor": {"login": os.environ.get("GITHUB_ACTOR", "")},
+              "html_url": f"{server_url}/{repo}/actions/runs/{run_id}",
+          }
+
+          payload = {
+              "action": "completed",
+              "repository": {"full_name": repo},
+              "workflow_run": workflow_run,
+          }
+
+          release_version = os.environ.get("RELEASE_VERSION", "").strip()
+          if release_version:
+              payload["release_version"] = release_version
+
+          body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+          headers = {
+              "Content-Type": "application/json",
+              "User-Agent": "GitHub-Actions-Kettu-Notify",
+              "X-GitHub-Event": "workflow_run",
+              "X-GitHub-Delivery": str(uuid.uuid4()),
+          }
+
+          secret = os.environ.get("KETTU_WEBHOOK_SECRET", "")
+          if secret:
+              sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+              headers["X-Hub-Signature-256"] = f"sha256={sig}"
+
+          req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Kettu failure notification sent (HTTP {resp.status}).")
+          PY
+
       - name: Clean up temporary credentials
         if: always()
         run: |
