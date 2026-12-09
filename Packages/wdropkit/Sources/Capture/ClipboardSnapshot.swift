@@ -96,25 +96,50 @@ extension ClipboardSnapshot {
             return snapshot.fileURLs.isEmpty ? .skipped(.empty) : .snapshot(snapshot)
         }
 
-        let recordableTypes = items.map { $0.types.filter(isRecordable) }
+        // 缓存本次剪贴板读取中解析过的 UTType，避免每个格式重复查 LaunchServices。
+        var utTypeCache: [String: UTType?] = [:]
+        utTypeCache.reserveCapacity(types.count)
+        func resolvedUTType(_ raw: String) -> UTType? {
+            if let cached = utTypeCache[raw] { return cached }
+            let resolved = UTType(raw)
+            utTypeCache[raw] = resolved
+            return resolved
+        }
+
+        let recordableTypes = items.map { item in
+            item.types.filter { type in
+                guard let utType = resolvedUTType(type.rawValue) else { return false }
+                return utType.isDeclared && !utType.isDynamic
+            }
+        }
         var captured = Array(repeating: [NSPasteboard.PasteboardType: Data](), count: items.count)
         var totalSize = 0
+        var hasCapturedImage = false
         // CB-06：先为纯文本保留容量，不能让来源排在前面的 HTML、RTF 或图片把它挤掉。
         for readsPlainText in [true, false] {
             for (index, item) in items.enumerated() {
                 for type in recordableTypes[index] where (type == .string) == readsPlainText {
-                    guard let data = item.data(forType: type) else { continue }
+                    guard let data = autoreleasepool(invoking: { item.data(forType: type) }) else { continue }
                     guard data.count <= snapshot.maximumItemSize - totalSize else {
-                        if snapshot.oversizedImage == nil, UTType(type.rawValue)?.conforms(to: .image) == true {
+                        if !hasCapturedImage, snapshot.oversizedImage == nil,
+                            resolvedUTType(type.rawValue)?.conforms(to: .image) == true
+                        {
                             snapshot.oversizedImage = data
                         }
-                        if snapshot.oversizedText == nil, [.string, .rtf, .rtfd, .html].contains(type) {
+                        if snapshot.oversizedText == nil,
+                            type == .string || type == .rtf || type == .rtfd || type == .html
+                        {
                             snapshot.oversizedText = .init(itemIndex: index, type: type.rawValue, data: data)
                         }
                         continue
                     }
                     totalSize += data.count
                     captured[index][type] = data
+                    if !hasCapturedImage, resolvedUTType(type.rawValue)?.conforms(to: .image) == true {
+                        // CB-06、CB-17：已有可用的完整图片时立即释放备用超大原图，避免峰值重叠。
+                        hasCapturedImage = true
+                        snapshot.oversizedImage = nil
+                    }
                 }
             }
         }
@@ -123,10 +148,6 @@ extension ClipboardSnapshot {
             types.compactMap { type in
                 captured[index][type].map { .init(itemIndex: index, type: type.rawValue, data: $0) }
             }
-        }
-        // CB-06、CB-17：已有可用的完整图片就不再需要超限的备用原图，避免随队列额外持有大 TIFF。
-        if snapshot.formats.contains(where: { UTType($0.type)?.conforms(to: .image) == true }) {
-            snapshot.oversizedImage = nil
         }
         if snapshot.formats.isEmpty, snapshot.oversizedImage == nil, snapshot.oversizedText == nil {
             return .skipped(.empty)

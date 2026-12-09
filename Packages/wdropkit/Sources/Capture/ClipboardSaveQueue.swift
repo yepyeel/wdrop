@@ -38,6 +38,8 @@ final class ClipboardSaveQueue {
     private let cleanupReceipt: @Sendable (UUID) async throws -> Void
     private let reconcileReceipts: @Sendable (Set<UUID>) async throws -> Void
     private var pending: [Pending] = []
+    private var pendingHead = 0
+    private var activeSpilledCount = 0
     private var nextOrder: UInt64 = 0
     private var saving: Task<Void, Never>?
     private var spillingOrder: UInt64?
@@ -49,8 +51,14 @@ final class ClipboardSaveQueue {
     }
     var failureChanged: ((Bool) -> Void)?
     var didDrain: (() -> Void)?
+    var didSaveSensitive: (() -> Void)?
     private(set) var metrics = Metrics()
     private var policy: ClipboardPolicy
+
+    /// 供测试核对逻辑出队后旧槽位是否已立即释放强引用，避免实际内存超出预算。
+    var retainedEntryCountForTesting: Int {
+        pending.count(where: { $0.entry != nil })
+    }
 
     init(
         directory: URL?, memoryBudget: Int = defaultMemoryBudget, policy: ClipboardPolicy,
@@ -88,7 +96,7 @@ final class ClipboardSaveQueue {
         nextOrder += 1
         let shouldSpill =
             bytes > max(0, memoryBudget - metrics.memoryBytes)
-            || pending.contains(where: { $0.directory != nil })
+            || activeSpilledCount > 0
         pending.append(
             Pending(
                 captureID: entry.item.id, order: order, capturedAt: entry.item.createdAt,
@@ -116,7 +124,7 @@ final class ClipboardSaveQueue {
             // CB-17：失败时保留的一条可能大于整个预算。先让它落盘，不能每点一次重试就
             // 继续接受一条大数据，让未消化的超额内容反复累加。
             while metrics.memoryBytes > memoryBudget,
-                let overflow = pending.last(where: { $0.entry != nil })
+                let overflow = pending[pendingHead...].last(where: { $0.entry != nil })
             {
                 try await spill(order: overflow.order)
             }
@@ -129,9 +137,12 @@ final class ClipboardSaveQueue {
 
     /// 只在维护屏障内调用。写失败时 entry 留在内存，成功之后才换成磁盘引用。
     private func spill(order: UInt64) async throws {
-        guard let record = pending.first(where: { $0.order == order }), let entry = record.entry else { return }
+        guard let index = pending[pendingHead...].firstIndex(where: { $0.order == order }),
+            let entry = pending[index].entry
+        else { return }
+        let bytes = pending[index].bytes
         spillingOrder = order
-        metrics.ingressBytes = record.bytes
+        metrics.ingressBytes = bytes
         refreshMetrics()
         defer {
             spillingOrder = nil
@@ -140,9 +151,12 @@ final class ClipboardSaveQueue {
         }
         let url = try await ClipboardPendingStore.write(entry, order: order, in: directory)
         // maintenance 屏障阻止保存任务取走尚未落盘的条目，也阻止 clear/prune 同时删它。
-        let index = pending.firstIndex(where: { $0.order == order })!
-        pending[index].directory = url
-        pending[index].entry = nil
+        let updatedIndex = pending[pendingHead...].firstIndex(where: { $0.order == order })!
+        if pending[updatedIndex].directory == nil {
+            activeSpilledCount += 1
+        }
+        pending[updatedIndex].directory = url
+        pending[updatedIndex].entry = nil
         metrics.spilledCount += 1
     }
 
@@ -166,6 +180,8 @@ final class ClipboardSaveQueue {
                 // 损坏的 manifest 不能让“清空全部”假成功；全部清空无需读取日期或内容。
                 try await ClipboardPendingStore.removeAll(in: directory)
                 pending.removeAll()
+                pendingHead = 0
+                activeSpilledCount = 0
                 nextOrder = 0
                 recovered = true
                 // 文件已删除：回收失败最多留下不含内容的 UUID，下次启动再对账。
@@ -193,6 +209,7 @@ final class ClipboardSaveQueue {
                     captureID: $0.captureID, order: $0.order, capturedAt: $0.capturedAt, sensitive: $0.sensitive,
                     bytes: $0.bytes, directory: $0.directory)
             })
+        activeSpilledCount += records.count
         nextOrder = (records.map(\.order).max().map { $0 + 1 }) ?? 0
         recovered = true
         refreshMetrics()
@@ -217,9 +234,10 @@ final class ClipboardSaveQueue {
     /// 仅在维护屏障内调用；磁盘删除失败时不从队列移除，也不假报清理成功。
     private func removePending(where matches: (Pending) -> Bool) async throws {
         defer { refreshMetrics() }
-        let orders = pending.filter(matches).map(\.order)
+        let orders = pending[pendingHead...].filter(matches).map(\.order)
         for order in orders {
-            guard let index = pending.firstIndex(where: { $0.order == order }) else { continue }
+            guard let index = pending[pendingHead...].firstIndex(where: { $0.order == order }) else { continue }
+            let hadDirectory = pending[index].directory != nil
             if let url = pending[index].directory {
                 do { try await ClipboardPendingStore.remove(url) } catch {
                     hasFailure = true
@@ -227,7 +245,26 @@ final class ClipboardSaveQueue {
                 }
                 try? await cleanupReceipt(pending[index].captureID)
             }
-            pending.removeAll { $0.order == order }
+            if hadDirectory { activeSpilledCount = max(0, activeSpilledCount - 1) }
+            removePendingAt(index)
+        }
+    }
+
+    private func removePendingAt(_ index: Int) {
+        if index == pendingHead {
+            // 立即释放已出队槽位持有的剪贴板内容（含大图与敏感数据），防止逻辑出队后仍滞留超过内存预算。
+            pending[index].entry = nil
+            pending[index].directory = nil
+            pendingHead += 1
+            if pendingHead == pending.count {
+                pending.removeAll(keepingCapacity: false)
+                pendingHead = 0
+            } else if pendingHead >= 64 && pendingHead * 2 >= pending.count {
+                pending.removeFirst(pendingHead)
+                pendingHead = 0
+            }
+        } else {
+            pending.remove(at: index)
         }
     }
 
@@ -250,17 +287,24 @@ final class ClipboardSaveQueue {
     }
 
     private func startSaving() {
-        guard recovered, !hasFailure, !maintenanceActive, saving == nil, !pending.isEmpty else {
+        guard recovered, !hasFailure, !maintenanceActive, saving == nil, pendingHead < pending.count else {
             return
         }
         saving = Task { [weak self] in
             guard let self else { return }
-            while !hasFailure, !maintenanceActive, let next = pending.first {
+            while !hasFailure, !maintenanceActive, pendingHead < pending.count {
+                let next = pending[pendingHead]
                 metrics.activeReadBytes = next.entry == nil ? next.bytes : 0
                 refreshMetrics()
                 do {
                     try await Self.persist(next, policy: policy, save: save, cleanupReceipt: cleanupReceipt)
-                    pending.removeAll { $0.order == next.order }
+                    if let index = pending[pendingHead...].firstIndex(where: { $0.order == next.order }) {
+                        if pending[index].directory != nil {
+                            activeSpilledCount = max(0, activeSpilledCount - 1)
+                        }
+                        removePendingAt(index)
+                    }
+                    if next.sensitive { didSaveSensitive?() }
                     refreshMetrics()
                 } catch {
                     hasFailure = true
@@ -269,7 +313,7 @@ final class ClipboardSaveQueue {
                 refreshMetrics()
             }
             saving = nil
-            if pending.isEmpty { didDrain?() }
+            if pendingHead >= pending.count { didDrain?() }
         }
     }
 
@@ -309,11 +353,20 @@ final class ClipboardSaveQueue {
     }
 
     private func refreshMetrics() {
-        metrics.pendingCount = pending.count
-        metrics.memoryBytes = pending.reduce(0) {
-            $0 + ($1.entry == nil || $1.order == spillingOrder ? 0 : $1.bytes)
+        let active = pending[pendingHead...]
+        metrics.pendingCount = active.count
+        var memory = 0
+        var disk = 0
+        for item in active {
+            if item.entry != nil && item.order != spillingOrder {
+                memory += item.bytes
+            }
+            if item.directory != nil {
+                disk += item.bytes
+            }
         }
-        metrics.diskBytes = pending.reduce(0) { $0 + ($1.directory == nil ? 0 : $1.bytes) }
+        metrics.memoryBytes = memory
+        metrics.diskBytes = disk
         metrics.peakMemoryBytes = max(metrics.peakMemoryBytes, metrics.memoryBytes)
         metrics.peakDiskBytes = max(metrics.peakDiskBytes, metrics.diskBytes)
         metrics.peakIngressBytes = max(metrics.peakIngressBytes, metrics.ingressBytes)

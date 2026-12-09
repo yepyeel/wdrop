@@ -18,13 +18,26 @@ public enum PasteboardWriter {
     public static func write(
         _ representations: [Representation.Content], to pasteboard: NSPasteboard, sourceBundleID: String
     ) {
-        let indices = Array(Set(representations.map(\.itemIndex))).sorted()
-        let items = indices.map { index in
-            let item = NSPasteboardItem()
-            for representation in representations where representation.itemIndex == index {
-                item.setData(representation.data, forType: .init(representation.type))
+        let items: [NSPasteboardItem]
+        if representations.allSatisfy({ $0.itemIndex == 0 }) {
+            if representations.isEmpty {
+                items = []
+            } else {
+                let item = NSPasteboardItem()
+                for representation in representations {
+                    item.setData(representation.data, forType: .init(representation.type))
+                }
+                items = [item]
             }
-            return item
+        } else {
+            let grouped = Dictionary(grouping: representations, by: \.itemIndex)
+            items = grouped.keys.sorted().map { index in
+                let item = NSPasteboardItem()
+                for representation in grouped[index] ?? [] {
+                    item.setData(representation.data, forType: .init(representation.type))
+                }
+                return item
+            }
         }
         items.first?.setString(sourceBundleID, forType: sourceType)
         pasteboard.clearContents()

@@ -74,4 +74,95 @@ struct SensitiveContentTests {
         #expect(try #require(entry("https://example.com/cb?token=sk-AbCdEfGhIjKlMnOpQrStUvWx")).item.isSensitive)
         #expect(try #require(entry("今天的会议纪要")).item.isSensitive == false)
     }
+
+    /// CB-15：UTF-8 状态机在前后边界、组合字符、贪心回溯卡号、100k 截断及全部密钥变体上与原正则 100% 等价。
+    @Test func stateMachineMatchesRegexEdgeCases() throws {
+        let boundary = "(?<![A-Za-z0-9_-])"
+        let referencePatterns: [NSRegularExpression] = try [
+            #"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"#,
+            boundary + #"sk-[A-Za-z0-9_-]{20,}"#,
+            boundary + #"[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"#,
+            boundary + #"gh[pousr]_[A-Za-z0-9]{36,}"#,
+            boundary + #"github_pat_[A-Za-z0-9_]{22,}"#,
+            boundary + #"glpat-[A-Za-z0-9_-]{20,}"#,
+            boundary + #"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"#,
+            boundary + #"xox[abprs]-[A-Za-z0-9-]{10,}"#,
+            boundary + #"AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"#,
+            boundary + #"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"#,
+        ].map { try NSRegularExpression(pattern: $0) }
+        let referenceCard = try NSRegularExpression(pattern: #"(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])"#)
+
+        func referenceContains(_ raw: String) -> Bool {
+            let text = String(raw.prefix(100_000))
+            let range = NSRange(text.startIndex..., in: text)
+            if referencePatterns.contains(where: { $0.firstMatch(in: text, range: range) != nil }) { return true }
+            return referenceCard.matches(in: text, range: range).contains { match in
+                guard let r = Range(match.range, in: text) else { return false }
+                let digits = text[r].filter(\.isNumber)
+                guard (13...19).contains(digits.count), let first = digits.first, ("3"..."6").contains(first) else {
+                    return false
+                }
+                var sum = 0
+                for (index, ch) in digits.reversed().enumerated() {
+                    guard var d = ch.wholeNumberValue else { return false }
+                    if index % 2 == 1 {
+                        d *= 2
+                        if d > 9 { d -= 9 }
+                    }
+                    sum += d
+                }
+                return sum % 10 == 0
+            }
+        }
+
+        let cases: [String] = [
+            // 重叠/相邻卡号贪心回溯边界
+            "4111-1111-1111-1111",
+            "1234 4111 1111 1111 1111",
+            "12345678901234567890-4111-1111-1111-1111",
+            "1234-5678-9012-3456 4111-1111-1111-1111",
+            "4111--1111-1111-1111",
+            "04111-1111-1111-1111",
+            // 负向前后断言与 Unicode 组合字符边界
+            "prefix_sk-1234567890123456789012345",
+            "prefix-sk-1234567890123456789012345",
+            "a\u{0301}sk-12345678901234567890",
+            " sk-12345678901234567890",
+            "sk-1234567890123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPLEx",
+            "ASIAIOSFODNN7EXAMPLE-",
+            "AIzaSyD-1234567890123456789012345678901",
+            "AIzaSyD-1234567890123456789012345678901x",
+            "AIzaSyD-1234567890123456789012345678901_",
+            "AIzaSyD-1234567890123456789012345678901 ",
+            // 全部密钥前缀与 PEM 变体
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "-----BEGIN  PRIVATE KEY-----",
+            "-----BEGIN lowercase PRIVATE KEY-----",
+            "rk_test_1234567890123456",
+            "sk_live_123456789012345",
+            "gho_123456789012345678901234567890123456",
+            "ghu_123456789012345678901234567890123456",
+            "ghs_123456789012345678901234567890123456",
+            "ghr_123456789012345678901234567890123456",
+            "ghx_123456789012345678901234567890123456",
+            "github_pat_1234567890123456789012",
+            "glpat-12345678901234567890",
+            "xoxp-1234567890",
+            "xoxs-1234567890",
+            "xoxz-1234567890",
+            "eyJhbGci.eyJzdWIi.",
+            "eyJhb.eyJzdWIi.sig",
+            // 100,000 字符截断边界：超出 100,000 字符之后的密钥不应触发
+            String(repeating: "a", count: 100_005) + " sk-12345678901234567890",
+            String(repeating: "a", count: 99_970) + " sk-12345678901234567890",
+        ]
+
+        for text in cases {
+            #expect(SensitiveContent.contains(in: text) == referenceContains(text))
+        }
+    }
 }
