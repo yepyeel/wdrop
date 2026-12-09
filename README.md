@@ -149,6 +149,8 @@ wdrop uses only three focused open-source Swift libraries:
 - [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts) — Customizable global shortcuts
 - [Sparkle](https://sparkle-project.org/) — macOS software update framework
 
+Community: [LINUX DO](https://linux.do/)
+
 ## License
 
 Released under the [MIT License](LICENSE).

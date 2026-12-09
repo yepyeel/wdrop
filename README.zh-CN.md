@@ -149,6 +149,8 @@ wdrop 仅依赖以下三个精简的开源 Swift 库：
 - [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts) — 可自定义全局快捷键
 - [Sparkle](https://sparkle-project.org/) — macOS 软件更新框架
 
+社区支持：[LINUX DO](https://linux.do/)
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
