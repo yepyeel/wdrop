@@ -35,9 +35,9 @@ public struct ItemRow: Equatable, Identifiable, Sendable {
             """
     }
 
-    /// 列表中显示的大小，见 `size`。
+    /// 列表中显示的大小，见 `size`。使用物化的 `itemRepSize` 表，避免遍历大容量 `representation` BLOB 页。
     public static let displaySize = """
-        COALESCE(item.byteSize, (SELECT SUM(length(data)) FROM representation WHERE itemRowID = item.rowID), 0)
+        COALESCE(item.byteSize, (SELECT totalBytes FROM itemRepSize WHERE itemRowID = item.rowID), 0)
         """
 
     /// ST-53：条目在 wdrop 中实际占用的空间：内容库中的文件（副本、剪切，堆中的文件也算）加上保存的剪贴板格式。
@@ -46,7 +46,7 @@ public struct ItemRow: Equatable, Identifiable, Sendable {
         (CASE WHEN item.blobHash IS NOT NULL THEN COALESCE(item.byteSize, 0) ELSE 0 END)
         + (SELECT COALESCE(SUM(child.byteSize), 0) FROM item child
             WHERE child.parentRowID = item.rowID AND child.blobHash IS NOT NULL)
-        + (SELECT COALESCE(SUM(length(data)), 0) FROM representation WHERE itemRowID = item.rowID)
+        + COALESCE((SELECT totalBytes FROM itemRepSize WHERE itemRowID = item.rowID), 0)
         """
 
     public init(row: Row) throws {

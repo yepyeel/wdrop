@@ -209,12 +209,12 @@ extension AppDatabase {
         since: Date, ignoredApps: Set<String> = [], zones: Set<Zone> = Set(Zone.allCases),
         zoneSince: [Zone: Date] = [:]
     ) -> AsyncValueObservation<Int> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Self.needsClassification(since: since, ignoredApps: ignoredApps, zones: zones, zoneSince: zoneSince)
                 .fetchCount(db)
         }
         .removeDuplicates()
-        .values(in: writer)
+        .values(in: writer, bufferingPolicy: .bufferingNewest(1))
     }
 
     /// PRD-03 §5.1：内容相同（指纹一致）的条目已有自动分类时，直接复用结果。

@@ -19,9 +19,9 @@ extension AppDatabase {
 
     /// 等待提取的条目数；数据库变化时给出新的值。
     public func observeExtractionBacklog() -> AsyncValueObservation<Int> {
-        ValueObservation.tracking { db in try Item.filter(Self.needsExtraction).fetchCount(db) }
+        ValueObservation.trackingConstantRegion { db in try Item.filter(Self.needsExtraction).fetchCount(db) }
             .removeDuplicates()
-            .values(in: writer)
+            .values(in: writer, bufferingPolicy: .bufferingNewest(1))
     }
 
     /// 写回摘录，没有可提取的文字时只记下提取过。只改这两列，不覆盖同时进行的存储方式转换等改动；

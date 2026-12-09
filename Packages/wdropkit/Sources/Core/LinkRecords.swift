@@ -39,11 +39,11 @@ extension AppDatabase {
 
     /// 等待获取标题的链接数；数据库变化时给出新的值。
     public func observeLinkMetadataBacklog(since: Date, ignoredApps: Set<String> = []) -> AsyncValueObservation<Int> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Self.needsLinkMetadata(since: since, ignoredApps: ignoredApps).fetchCount(db)
         }
         .removeDuplicates()
-        .values(in: writer)
+        .values(in: writer, bufferingPolicy: .bufferingNewest(1))
     }
 
     /// 写回网页标题，取不到时只记下获取过。标题只替换原来的网址：用户改过的名称不覆盖。
@@ -68,6 +68,16 @@ extension AppDatabase {
     public func siteIconFetchedAt(for host: String) throws -> Date? {
         try writer.read { db in
             try Date.fetchOne(db, sql: "SELECT fetchedAt FROM siteIcon WHERE host = ?", arguments: [host])
+        }
+    }
+
+    /// CB-09：只查询图标时间戳与是否存在有效数据，避免检查 7/30 天 TTL 时读取整份 PNG BLOB。
+    public func siteIconFreshness(for host: String) throws -> (hasIcon: Bool, fetchedAt: Date)? {
+        try writer.read { db in
+            try Row.fetchOne(
+                db, sql: "SELECT length(data) > 0 AS hasIcon, fetchedAt FROM siteIcon WHERE host = ?",
+                arguments: [host]
+            ).map { ($0["hasIcon"], $0["fetchedAt"]) }
         }
     }
 

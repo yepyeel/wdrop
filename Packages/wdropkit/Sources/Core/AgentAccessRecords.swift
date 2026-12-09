@@ -84,7 +84,7 @@ extension AgentActivityRecord: FetchableRecord, PersistableRecord {
 
 extension Item {
     package static func agentSourceIdentifier(for key: String) -> String {
-        agentSourcePrefix + SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        agentSourcePrefix + ContentFingerprint.hex(SHA256.hash(data: Data(key.utf8)))
     }
 }
 
@@ -215,7 +215,7 @@ extension AppDatabase {
     }
 
     public func observeAgentClients() -> AsyncValueObservation<[AgentClientRecord]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try AgentClientRecord.order(Column("lastCallAt").desc, Column("clientKey")).fetchAll(db)
         }
         .removeDuplicates()
@@ -240,7 +240,7 @@ extension AppDatabase {
     }
 
     public func observeAgentActivity(limit: Int = 100) -> AsyncValueObservation<[AgentActivityRecord]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             try Self.recentAgentActivity(in: db, limit: limit)
         }
         .removeDuplicates()
@@ -248,7 +248,9 @@ extension AppDatabase {
     }
 
     public func observeAgentActivityEntries(limit: Int = 20) -> AsyncValueObservation<[AgentActivityEntry]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
+            // 无论最近活动是否为空，显式注册 item 表访问，确保条目改名/删除/敏感标记变动始终刷新。
+            try db.registerAccess(to: Item.all())
             let records = try Self.recentAgentActivity(in: db, limit: limit)
             let ids = Array(Set(records.flatMap(\.itemIDs)))
             let targets = try Self.activityTargets(ids, in: db)
@@ -308,22 +310,28 @@ extension AppDatabase {
 
     private static func pruneAgentActivity(in db: Database, now: Date) throws {
         // MC-70, MC-72: each attempt is recorded, but failures cannot displace successful calls.
+        // 拆为按索引命中的独立语句，利用 agentActivity_on_occurredAt 与 agentActivity_on_outcome_rowID 避免全表扫描。
         try db.execute(
-            sql: """
-                DELETE FROM agentActivity
-                WHERE occurredAt < ?
-                    OR (outcome = 'ok' AND rowID <= (
-                        SELECT rowID FROM agentActivity WHERE outcome = 'ok'
-                        ORDER BY rowID DESC LIMIT 1 OFFSET ?
-                    ))
-                    OR (outcome != 'ok' AND rowID <= (
-                        SELECT rowID FROM agentActivity WHERE outcome != 'ok'
-                        ORDER BY rowID DESC LIMIT 1 OFFSET ?
-                    ))
-                """,
-            arguments: [
-                now.addingTimeInterval(-agentActivityRetention), agentSuccessActivityLimit, agentFailureActivityLimit,
-            ])
+            sql: "DELETE FROM agentActivity WHERE occurredAt < ?",
+            arguments: [now.addingTimeInterval(-agentActivityRetention)])
+        if let okCutoff = try Int64.fetchOne(
+            db,
+            sql: "SELECT rowID FROM agentActivity WHERE outcome = 'ok' ORDER BY rowID DESC LIMIT 1 OFFSET ?",
+            arguments: [agentSuccessActivityLimit])
+        {
+            try db.execute(
+                sql: "DELETE FROM agentActivity WHERE outcome = 'ok' AND rowID <= ?",
+                arguments: [okCutoff])
+        }
+        if let failCutoff = try Int64.fetchOne(
+            db,
+            sql: "SELECT rowID FROM agentActivity WHERE outcome != 'ok' ORDER BY rowID DESC LIMIT 1 OFFSET ?",
+            arguments: [agentFailureActivityLimit])
+        {
+            try db.execute(
+                sql: "DELETE FROM agentActivity WHERE outcome != 'ok' AND rowID <= ?",
+                arguments: [failCutoff])
+        }
     }
 
     private static func recentAgentActivity(in db: Database, limit: Int) throws -> [AgentActivityRecord] {

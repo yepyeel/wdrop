@@ -334,4 +334,259 @@ struct AppDatabaseTests {
         #expect(saved.sensitivityOverride == false)
         #expect(!saved.isSensitive)
     }
+
+    /// v19：从带数据的 v18 数据库升级时正确回填 `itemRepSize`、保持触发器一致性，且元数据更新不触发无效 FTS 重建。
+    @Test func v19MigrationBackfillsItemRepSizeAndPreservesFTSIntegrity() throws {
+        let queue = try DatabaseQueue()
+        try AppDatabase.migrator.migrate(queue, upTo: "v18")
+        let id1 = UUID()
+        let id2 = UUID()
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO item (id, zone, storage, kind, title, searchText, sourceAppName, isSensitive,
+                        isPreviewOnly, createdAt, lastUsedAt, useCount, syncVersion)
+                    VALUES (?, 'clipboard', 'copy', 'text', 'Alpha Note', 'Hello World', NULL, 0, 0,
+                        '2026-10-28 00:00:00', '2026-10-28 00:00:00', 0, 0),
+                           (?, 'library', 'copy', 'richText', 'Beta Doc', 'Second Entry', 'Safari', 0, 0,
+                        '2026-10-28 00:01:00', '2026-10-28 00:01:00', 0, 0)
+                    """, arguments: [id1, id2])
+            try db.execute(
+                sql: """
+                    INSERT INTO representation (itemRowID, itemIndex, position, type, data)
+                    VALUES (1, 0, 0, 'public.utf8-plain-text', ?),
+                           (1, 0, 1, 'public.html', ?),
+                           (2, 0, 0, 'public.utf8-plain-text', ?)
+                    """, arguments: [Data(repeating: 65, count: 120), Data(), Data(repeating: 66, count: 500)])
+        }
+
+        let database = try AppDatabase(queue)
+
+        func verifyRepSizesMatchTruth() throws {
+            let (mismatches, orphans) = try database.writer.read { db in
+                let mismatches =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT COUNT(*) FROM (
+                                SELECT itemRowID, SUM(length(data)) AS total FROM representation GROUP BY itemRowID
+                            ) truth
+                            LEFT JOIN itemRepSize rs USING (itemRowID)
+                            WHERE COALESCE(rs.totalBytes, 0) != truth.total
+                            """) ?? -1
+                let orphans =
+                    try Int.fetchOne(
+                        db,
+                        sql: "SELECT COUNT(*) FROM itemRepSize WHERE itemRowID NOT IN (SELECT rowID FROM item)") ?? -1
+                return (mismatches, orphans)
+            }
+            #expect(mismatches == 0)
+            #expect(orphans == 0)
+        }
+
+        try verifyRepSizesMatchTruth()
+        let initialSize1 = try database.writer.read {
+            try Int64.fetchOne($0, sql: "SELECT totalBytes FROM itemRepSize WHERE itemRowID = 1")
+        }
+        let initialSize2 = try database.writer.read {
+            try Int64.fetchOne($0, sql: "SELECT totalBytes FROM itemRepSize WHERE itemRowID = 2")
+        }
+        #expect(initialSize1 == 120)
+        #expect(initialSize2 == 500)
+
+        // 插入、更新、删除与级联删除后 `itemRepSize` 始终与真实值一致。
+        try database.writer.write { db in
+            try db.execute(
+                sql:
+                    "INSERT INTO representation (itemRowID, itemIndex, position, type, data) VALUES (1, 1, 0, 'public.rtf', ?)",
+                arguments: [Data(repeating: 67, count: 80)])
+            try db.execute(
+                sql: "UPDATE representation SET data = ? WHERE itemRowID = 1 AND itemIndex = 0 AND position = 0",
+                arguments: [Data(repeating: 68, count: 220)])
+            try db.execute(sql: "DELETE FROM representation WHERE itemRowID = 1 AND itemIndex = 1 AND position = 0")
+        }
+        try verifyRepSizesMatchTruth()
+        let updatedSize1 = try database.writer.read {
+            try Int64.fetchOne($0, sql: "SELECT totalBytes FROM itemRepSize WHERE itemRowID = 1")
+        }
+        #expect(updatedSize1 == 220)
+
+        try database.deletePermanently([id2])
+        try verifyRepSizesMatchTruth()
+
+        // FTS5 守卫：批量元数据更新不破坏索引，NULL ↔ 非 NULL 与仅大小写变化仍正确同步。
+        try database.markUsed([(id1, .now)], movesToFront: false)
+        try database.rename(id1, to: "alpha note")
+        try database.writer.write { db in
+            try db.execute(sql: "UPDATE item SET sourceAppName = 'XcodeUnique' WHERE id = ?", arguments: [id1])
+        }
+        let foundAfterNullToText = try database.writer.read {
+            try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM item_fts WHERE item_fts MATCH '\"xcodeunique\"'")
+        }
+        #expect(foundAfterNullToText == 1)
+
+        try database.writer.write { db in
+            try db.execute(sql: "UPDATE item SET sourceAppName = NULL WHERE id = ?", arguments: [id1])
+            try db.execute(sql: "INSERT INTO item_fts(item_fts, rank) VALUES ('integrity-check', 1)")
+        }
+        let foundAfterTextToNull = try database.writer.read {
+            try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM item_fts WHERE item_fts MATCH '\"xcodeunique\"'")
+        }
+        #expect(foundAfterTextToNull == 0)
+    }
+
+    /// v19 索引在 `ANALYZE` 后必须被 SQLite 真正选中，且主列表查询不退化为临时排序。
+    @Test func v19IndexesAreChosenAfterAnalyze() throws {
+        let database = try AppDatabase.inMemory()
+        try database.writer.write { db in
+            let insert = try db.makeStatement(
+                sql: """
+                    INSERT INTO item (id, zone, storage, kind, title, searchText, category, categorySource, blobHash,
+                        isSensitive, isPreviewOnly, createdAt, lastUsedAt, useCount, deletedAt, isStack,
+                        extractedAt, linkFetchedAt, syncVersion)
+                    VALUES (?, ?, 'copy', ?, ?, ?, ?, 'jev', ?, 0, 0, ?, ?, 0, ?, ?, ?, ?, 0)
+                    """)
+            for index in 1...1_200 {
+                let zone = index % 3 == 0 ? "library" : "clipboard"
+                let kind = index % 10 == 0 ? "link" : "text"
+                let deleted: String? = (zone == "library" && index % 12 == 0) ? "2026-12-01 00:00:00" : nil
+                let isStack = zone == "library" && deleted == nil && index % 200 == 0
+                let blob: String? = index % 5 == 0 ? "blob-\(index)" : nil
+                let extracted: String? = (blob != nil && index % 100 == 0) ? nil : "2026-12-01 00:00:00"
+                let linkFetched: String? = (kind == "link" && index % 100 == 0) ? nil : "2026-12-01 00:00:00"
+                let created = String(format: "2026-12-%02d 12:%02d:00", (index % 28) + 1, index % 60)
+                try insert.execute(
+                    arguments: [
+                        UUID(), zone, kind, "Item \(index)", "Body \(index)",
+                        index % 2 == 0 ? "source_code" : "report_doc", blob, created, created, deleted, isStack,
+                        extracted, linkFetched,
+                    ])
+            }
+            try db.execute(sql: "ANALYZE")
+        }
+
+        func plan(_ sql: String, arguments: StatementArguments = []) throws -> [String] {
+            try database.writer.read { db in
+                try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + sql, arguments: arguments).map { $0["detail"] }
+            }
+        }
+
+        let activeList = try plan(
+            "SELECT * FROM item WHERE item.parentRowID IS NULL AND item.zone = ? AND item.deletedAt IS NULL ORDER BY item.createdAt DESC, item.rowID DESC LIMIT 500",
+            arguments: ["clipboard"])
+        #expect(activeList.joined().contains("item_on_active_zone_createdAt"))
+        #expect(!activeList.joined().contains("TEMP B-TREE"))
+
+        let deletedList = try plan(
+            "SELECT * FROM item WHERE item.parentRowID IS NULL AND item.zone = ? AND item.deletedAt IS NOT NULL ORDER BY item.deletedAt DESC, item.rowID DESC LIMIT 500",
+            arguments: ["library"])
+        #expect(deletedList.joined().contains("item_on_recentlyDeleted"))
+        #expect(!deletedList.joined().contains("TEMP B-TREE"))
+
+        let sidebarActive = try plan(
+            "SELECT COUNT(*) FROM item WHERE parentRowID IS NULL AND zone = 'library' AND deletedAt IS NULL")
+        #expect(sidebarActive.joined().contains("COVERING INDEX item_on_active_zone_createdAt"))
+
+        let sidebarDeleted = try plan(
+            "SELECT COUNT(*) FROM item WHERE parentRowID IS NULL AND zone = 'library' AND deletedAt IS NOT NULL")
+        #expect(sidebarDeleted.joined().contains("COVERING INDEX item_on_recentlyDeleted"))
+
+        let pendingExtraction = try plan(
+            "SELECT COUNT(*) FROM item WHERE extractedAt IS NULL AND deletedAt IS NULL AND (NOT isStack) AND ((blobHash IS NOT NULL) OR (bookmark IS NOT NULL))"
+        )
+        #expect(pendingExtraction.joined().contains("item_on_pendingExtraction"))
+
+        let pendingLink = try plan(
+            "SELECT COUNT(*) FROM item WHERE (kind = ?) AND (linkFetchedAt IS NULL) AND (deletedAt IS NULL) AND (NOT isSensitive)",
+            arguments: ["link"])
+        #expect(pendingLink.joined().contains("item_on_pendingLink"))
+
+        let categoryNonStack = try plan(
+            "SELECT item.category, COUNT(*) FROM item WHERE item.zone = ? AND item.deletedAt IS NULL AND item.parentRowID IS NULL AND item.isStack = 0 AND item.category IS NOT NULL GROUP BY item.category",
+            arguments: ["library"])
+        #expect(categoryNonStack.joined().contains("COVERING INDEX item_on_category_active"))
+
+        let categoryStack = try plan(
+            "SELECT DISTINCT parent.rowID FROM item parent WHERE parent.zone = ? AND parent.deletedAt IS NULL AND parent.parentRowID IS NULL AND parent.isStack = 1",
+            arguments: ["library"])
+        #expect(categoryStack.joined().contains("COVERING INDEX item_on_active_stack"))
+    }
+
+    /// SH-20：`withRepresentationSnapshot` 单次 SQL 内联小表示，大 BLOB 延迟到显式选中才读取。
+    @Test func representationSnapshotInlinesSmallBlobsAndDefersLargeBlobs() throws {
+        let database = try AppDatabase.inMemory()
+        let bigImage = Data(repeating: 0xAA, count: 128 * 1_024)
+        let smallText = Data("inline hello".utf8)
+        let item = try database.insert(
+            Item(zone: .clipboard, kind: .richText, title: "Mixed"),
+            representations: [
+                .init(itemIndex: 0, type: "public.tiff", data: bigImage),
+                .init(itemIndex: 0, type: "public.utf8-plain-text", data: smallText),
+            ])
+
+        final class Counter: @unchecked Sendable { var queries = 0 }
+        let counter = Counter()
+        try database.writer.write { db in
+            db.trace { event in
+                if case .statement(let statement) = event, statement.sql.contains("FROM \"representation\"") {
+                    counter.queries += 1
+                }
+            }
+        }
+
+        // 只读取内联小文本时只需 1 次 representation 查询。
+        let loadedText: String? = try database.withRepresentationSnapshot(of: item.id) { _, metadata, loadData in
+            #expect(metadata.map(\.byteCount) == [bigImage.count, smallText.count])
+            let textMeta = try #require(metadata.first { $0.type == "public.utf8-plain-text" })
+            let data = try #require(try loadData(textMeta.itemIndex, textMeta.position))
+            return try #require(String(data: data, encoding: .utf8))
+        }
+        #expect(loadedText == "inline hello")
+        #expect(counter.queries == 1)
+
+        // 显式读取超过内联阈值的大 BLOB 时触发第二次按主键读取并还原完整字节。
+        counter.queries = 0
+        let loadedBig: Data? = try database.withRepresentationSnapshot(of: item.id) { _, metadata, loadData in
+            let imageMeta = try #require(metadata.first { $0.type == "public.tiff" })
+            return try #require(try loadData(imageMeta.itemIndex, imageMeta.position))
+        }
+        #expect(loadedBig == bigImage)
+        #expect(counter.queries == 2)
+
+        // 已删除条目即使 rowID 被复用也不能读到新条目的表示。
+        try database.deletePermanently([item.id])
+        _ = try database.insert(
+            Item(zone: .clipboard, kind: .text, title: "Reused"),
+            representations: [.init(itemIndex: 0, type: "public.utf8-plain-text", data: Data("other".utf8))])
+        let stale: Int? = try database.withRepresentationSnapshot(of: item.id) { _, metadata, _ in metadata.count }
+        #expect(stale == nil)
+    }
+
+    /// CB-15、CB-30：磁盘缩略图对账只保留有效、未删除、非敏感图片条目的内容指纹。
+    @Test func activeImageContentHashesExcludeSensitiveDeletedAndNonImages() throws {
+        let database = try AppDatabase.inMemory()
+        var kept = Item(zone: .clipboard, kind: .image, title: "Active Image")
+        kept.contentHash = "hash-active"
+        kept = try database.insert(kept)
+
+        var sensitive = Item(zone: .clipboard, kind: .image, title: "Sensitive Image")
+        sensitive.isSensitive = true
+        sensitive.contentHash = "hash-sensitive"
+        sensitive = try database.insert(sensitive)
+
+        var deleted = Item(zone: .library, kind: .image, title: "Deleted Image")
+        deleted.contentHash = "hash-deleted"
+        deleted = try database.insert(deleted)
+        try database.markDeleted([deleted.id])
+
+        var text = Item(zone: .clipboard, kind: .text, title: "Text")
+        text.contentHash = "hash-text"
+        _ = try database.insert(text)
+
+        #expect(try database.activeImageContentHashes() == ["hash-active"])
+        #expect(try database.isImageEligibleForDiskThumbnail(id: kept.id, contentHash: "hash-active"))
+        #expect(try !database.isImageEligibleForDiskThumbnail(id: kept.id, contentHash: "wrong-hash"))
+        #expect(try !database.isImageEligibleForDiskThumbnail(id: sensitive.id, contentHash: "hash-sensitive"))
+        #expect(try !database.isImageEligibleForDiskThumbnail(id: deleted.id, contentHash: "hash-deleted"))
+    }
 }

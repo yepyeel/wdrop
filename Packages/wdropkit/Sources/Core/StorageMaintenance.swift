@@ -42,7 +42,17 @@ extension AppDatabase {
             if current.health == .ok, previous.health != .ok, current.kind == .image, current.recognizedText == nil {
                 current.recognizedAt = nil
             }
-            if current != previous { try current.update(db) }
+            if current != previous {
+                var columns: [String] = []
+                if current.health != previous.health { columns.append("health") }
+                if current.bookmark != previous.bookmark { columns.append("bookmark") }
+                if current.lastKnownPath != previous.lastKnownPath { columns.append("lastKnownPath") }
+                if current.title != previous.title { columns.append("title") }
+                if current.searchText != previous.searchText { columns.append("searchText") }
+                if current.extractedAt != previous.extractedAt { columns.append("extractedAt") }
+                if current.recognizedAt != previous.recognizedAt { columns.append("recognizedAt") }
+                try current.update(db, columns: columns)
+            }
             return current.health
         }
     }
@@ -64,7 +74,12 @@ extension AppDatabase {
             item.recognizedAt = nil
             // CB-05：独立引用可能在钉住期间重新定位，回到剪贴板后按当前位置去重。
             if item.contentHash != nil { item.contentHash = ContentFingerprint.hash(filePaths: [path]) }
-            try item.update(db)
+            try item.update(
+                db,
+                columns: [
+                    "bookmark", "lastKnownPath", "title", "health", "searchText", "extractedAt",
+                    "recognizedText", "recognizedAt", "contentHash",
+                ])
             // ST-13、SE-02：重新定位展开的成员后，同步父堆的名称、检索内容和文件组指纹。
             if let parent = item.parentRowID { try Self.refreshStacks([parent], in: db) }
         }
@@ -73,15 +88,26 @@ extension AppDatabase {
     /// PRD-02 §10：按事务中的最新子条目汇总整堆状态，不能把检查开始时的旧引用写回已转换的堆。
     public func refreshReferenceStackHealth(_ id: Item.ID) throws -> ReferenceHealth? {
         try writer.write { db in
-            guard var stack = try Item.filter(Item.Columns.id == id).fetchOne(db),
-                stack.storage == .reference, stack.isStack
+            guard
+                let stack = try Row.fetchOne(
+                    db,
+                    sql: "SELECT rowID, storage, isStack, health FROM item WHERE id = ?",
+                    arguments: [id]),
+                (stack["storage"] as String?) == StorageMode.reference.rawValue,
+                (stack["isStack"] as Bool) == true
             else { return nil }
-            let states = try Item.filter(Item.Columns.parentRowID == stack.rowID).fetchAll(db).compactMap(\.health)
+            let rowID: Int64 = stack["rowID"]
+            let currentHealth = (stack["health"] as String?).flatMap(ReferenceHealth.init)
+            let states = try String.fetchAll(
+                db,
+                sql: "SELECT DISTINCT health FROM item WHERE parentRowID = ? AND health IS NOT NULL",
+                arguments: [rowID])
             let health: ReferenceHealth =
-                states.contains(.missing) ? .missing : states.contains(.unavailable) ? .unavailable : .ok
-            if stack.health != health {
-                stack.health = health
-                try stack.update(db)
+                states.contains(ReferenceHealth.missing.rawValue)
+                ? .missing : states.contains(ReferenceHealth.unavailable.rawValue) ? .unavailable : .ok
+            if currentHealth != health {
+                try db.execute(
+                    sql: "UPDATE item SET health = ? WHERE rowID = ?", arguments: [health.rawValue, rowID])
             }
             return health
         }

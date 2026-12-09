@@ -17,7 +17,7 @@ extension AppDatabase {
 
     /// 展开的子卡片持续观察成员变化；不能只在初次展开时读一次（ST-05、ST-13）。
     public func observeFiles(in stack: Item) -> AsyncValueObservation<[Item]> {
-        ValueObservation.tracking { db in
+        ValueObservation.trackingConstantRegion { db in
             let parent = Item.select(Item.Columns.rowID).filter(Item.Columns.id == stack.id)
             return try Item.filter(parent.contains(Item.Columns.parentRowID)).order(Item.Columns.rowID).fetchAll(db)
         }
@@ -30,10 +30,11 @@ extension AppDatabase {
     }
 
     private static func stackMemberships(of ids: [Item.ID], in db: Database) throws -> [StackMembership] {
+        let idSet = Set(ids)
         let selected = try Item.filter(ids.contains(Item.Columns.id)).fetchAll(db)
         let members = selected.filter { $0.parentRowID != nil }
         return try Dictionary(grouping: members, by: { $0.parentRowID! }).compactMap { rowID, files in
-            guard let parent = try Item.fetchOne(db, key: rowID), !ids.contains(parent.id) else { return nil }
+            guard let parent = try Item.fetchOne(db, key: rowID), !idSet.contains(parent.id) else { return nil }
             let collections = try Row.fetchAll(
                 db,
                 sql: """
@@ -101,15 +102,16 @@ extension AppDatabase {
             else { continue }
             current.createdAt = max(item.createdAt, parent?.createdAt ?? item.createdAt)
             current.addedAt = current.createdAt > item.createdAt ? item.addedAt ?? item.createdAt : item.addedAt
-            try current.update(db)
+            try current.update(db, columns: ["createdAt", "addedAt"])
         }
     }
 
     private static func restoreStackMemberships(
         _ memberships: [StackMembership], for ids: [Item.ID], in db: Database
     ) throws {
+        let idSet = Set(ids)
         for membership in memberships {
-            let selected = membership.fileIDs.filter { ids.contains($0) }
+            let selected = membership.fileIDs.filter { idSet.contains($0) }
             var files = try Item.filter(selected.contains(Item.Columns.id)).fetchAll(db).filter {
                 $0.deletedAt == nil && $0.parentRowID == nil && $0.zone == membership.parent.zone
             }
@@ -140,15 +142,19 @@ extension AppDatabase {
             _ = try Item.filter(files.map(\.id).contains(Item.Columns.id))
                 .updateAll(db, Item.Columns.parentRowID.set(to: parent.rowID))
             // ST-24：重新组成堆后，集合由父条目统一管理，不能留下日后再次脱离时复活的旧关系。
-            for file in files {
-                try db.execute(sql: "DELETE FROM collectionItem WHERE itemRowID = ?", arguments: [file.rowID])
+            let fileRowIDs = files.compactMap(\.rowID)
+            if !fileRowIDs.isEmpty {
+                let placeholders = databaseQuestionMarks(count: fileRowIDs.count)
+                try db.execute(
+                    sql: "DELETE FROM collectionItem WHERE itemRowID IN (\(placeholders))",
+                    arguments: StatementArguments(fileRowIDs))
             }
             // ST-11、CB-30：独立期间的新使用/捕获时间必须带回父堆，不能被父堆旧的期限连带清理。
             for file in files {
                 parent.createdAt = max(parent.createdAt, file.createdAt)
                 parent.lastUsedAt = max(parent.lastUsedAt, file.lastUsedAt)
             }
-            try parent.update(db)
+            try parent.update(db, columns: ["createdAt", "lastUsedAt"])
             try refreshStacks([parent.rowID!], in: db)
         }
     }
@@ -189,7 +195,7 @@ extension AppDatabase {
                 file.contentHash = file.lastKnownPath.map { ContentFingerprint.hash(filePaths: [$0]) }
             }
             file.parentRowID = nil
-            try file.update(db)
+            try file.update(db, columns: ["addedAt", "createdAt", "lastUsedAt", "contentHash", "parentRowID"])
         }
     }
 
@@ -197,6 +203,30 @@ extension AppDatabase {
     /// 堆上汇总的正文摘录、识别文字各自最多保留的字数，和剪贴板写入全文索引的上限一致；更长的部分搜不到。
     /// 几百个文件组成的堆不会在每个成员处理完后反复重建一个超长的索引行。
     static let stackTextLimit = 100_000
+
+    /// 有界按 `\n` 拼接并在 `stackTextLimit` 处停止，避免大堆先构造数 MB 完整中间串再截断。
+    static func boundedJoined(_ parts: [String], limit: Int = stackTextLimit) -> String {
+        guard !parts.isEmpty, limit > 0 else { return "" }
+        var result = ""
+        var remaining = limit
+        for (index, part) in parts.enumerated() {
+            if index > 0 {
+                guard remaining > 0 else { break }
+                result.append("\n")
+                remaining -= 1
+            }
+            guard remaining > 0 else { break }
+            if part.count <= remaining {
+                result.append(part)
+                remaining -= part.count
+            } else {
+                result.append(contentsOf: part.prefix(remaining))
+                remaining = 0
+                break
+            }
+        }
+        return result
+    }
 
     /// SE-02、ST-25：堆的检索内容是每个成员的当前显示名和路径（自定义堆名不包含成员名称），
     /// 再加上成员的正文摘录：堆中的子条目不单独显示，摘录汇总到堆上才能按正文找到整个堆。
@@ -207,8 +237,8 @@ extension AppDatabase {
     }
 
     private static func stackSearchText(names: [String], excerpts: [String]) -> String {
-        let excerpts = String(excerpts.joined(separator: "\n").prefix(stackTextLimit))
-        return (names + [excerpts]).filter { !$0.isEmpty }.joined(separator: "\n")
+        let joinedExcerpts = boundedJoined(excerpts, limit: stackTextLimit)
+        return (names + [joinedExcerpts]).filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     /// SE-02 升级（v12）：已经提取过的成员不会再进提取队列，已有的堆在这里用保存的摘录补上汇总，不重新读取文件。
@@ -235,13 +265,53 @@ extension AppDatabase {
         }
     }
 
-    /// 某个成员提取或识别完成后，只更新堆汇总的检索内容和识别文字，不改动堆的其他列。
+    /// 某个成员提取或识别完成后，只读取必需列并跳过内容未变化的父堆写入，避免无谓的 FTS 重建。
     static func refreshStackText(_ rowID: Int64, in db: Database) throws {
-        let files = try Item.filter(Item.Columns.parentRowID == rowID).order(Item.Columns.rowID).fetchAll(db)
-        guard !files.isEmpty else { return }
+        guard
+            let parent = try Row.fetchOne(
+                db,
+                sql: "SELECT searchText, recognizedText FROM item WHERE rowID = ? AND isStack = 1",
+                arguments: [rowID])
+        else { return }
+        let memberRows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT title, lastKnownPath, originalPath, searchText, recognizedText, storage, blobHash, isStack
+                FROM item WHERE parentRowID = ? ORDER BY rowID
+                """,
+            arguments: [rowID])
+        guard !memberRows.isEmpty else { return }
+        var names: [String] = []
+        names.reserveCapacity(memberRows.count * 2)
+        var excerpts: [String] = []
+        var recognized: [String] = []
+        for row in memberRows {
+            let title: String = row["title"]
+            names.append(title)
+            if let path: String = row["lastKnownPath"] ?? row["originalPath"] {
+                names.append(path)
+            }
+            let storage = (row["storage"] as String?).flatMap(StorageMode.init) ?? .copy
+            let isFile = storage != .copy || (row["blobHash"] as String?) != nil || (row["isStack"] as Bool)
+            let searchText: String = row["searchText"]
+            if isFile {
+                let parts = searchText.split(separator: "\n", maxSplits: 1)
+                if parts.count == 2 { excerpts.append(String(parts[1])) }
+            } else if !searchText.isEmpty {
+                excerpts.append(searchText)
+            }
+            if let ocr: String = row["recognizedText"] {
+                recognized.append(ocr)
+            }
+        }
+        let newSearchText = stackSearchText(names: names, excerpts: excerpts)
+        let newRecognizedText: String? = recognized.isEmpty ? nil : boundedJoined(recognized, limit: stackTextLimit)
+        let oldSearchText: String = parent["searchText"]
+        let oldRecognizedText: String? = parent["recognizedText"]
+        guard newSearchText != oldSearchText || newRecognizedText != oldRecognizedText else { return }
         try Item.filter(Item.Columns.rowID == rowID && Column("isStack") == true).updateAll(
-            db, Item.Columns.searchText.set(to: stackSearchText(of: files)),
-            Item.Columns.recognizedText.set(to: stackRecognizedText(of: files)))
+            db, Item.Columns.searchText.set(to: newSearchText),
+            Item.Columns.recognizedText.set(to: newRecognizedText))
     }
 
     static func refreshStacks(_ rowIDs: [Int64], in db: Database) throws {
@@ -269,7 +339,11 @@ extension AppDatabase {
                 let states = files.compactMap(\.health)
                 stack.health = states.contains(.missing) ? .missing : states.contains(.unavailable) ? .unavailable : .ok
             }
-            try stack.update(db)
+            try stack.update(
+                db,
+                columns: [
+                    "title", "searchText", "recognizedText", "contentHash", "byteSize", "kind", "health",
+                ])
         }
     }
 }
