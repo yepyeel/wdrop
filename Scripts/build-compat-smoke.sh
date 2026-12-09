@@ -4,7 +4,7 @@
 # 可以拷到 macOS 14、15、26 的 Apple 芯片或 Intel Mac 上运行：
 #   - 调试版 App（临时签名，带调试命令），压缩为 wdrop-dev.zip
 #   - 运行时探针和界面回归测试的可执行文件
-#   - 发送调试命令的小工具
+#   - 发送调试命令和检查剪贴板的小工具
 # 用法：Scripts/build-compat-smoke.sh <输出目录>
 set -euo pipefail
 
@@ -57,15 +57,19 @@ build() {  # <输出名> <源文件…>
 build compat-runtime-probe "${package[@]}" Scripts/RegressionTests/CompatRuntimeProbe.swift
 build legacy-ui-tests "${package[@]}" "${app_ui[@]}" Scripts/RegressionTests/LegacyUITests.swift
 build text-entry-tests "${package[@]}" "${app_ui[@]}" Scripts/RegressionTests/TextEntryTests.swift
-for arch in "${archs[@]}"; do
-    # 脚本式的顶层代码，不用上面的 -parse-as-library
-    xcrun swiftc -target "$arch-apple-macos$minimum" -module-cache-path "$work/module-cache" \
-        Scripts/debug-command.swift -o "$work/debug-command-$arch"
+# 脚本式的顶层代码，不用上面的 -parse-as-library
+for tool in debug-command:Scripts/debug-command.swift pasteboard-tool:Scripts/RegressionTests/PasteboardTool.swift; do
+    name=${tool%%:*}
+    for arch in "${archs[@]}"; do
+        xcrun swiftc -target "$arch-apple-macos$minimum" -module-cache-path "$work/module-cache" \
+            "${tool#*:}" -o "$work/$name-$arch"
+    done
+    lipo -create "$work/$name"-arm64 "$work/$name"-x86_64 -output "$out/$name"
 done
-lipo -create "$work"/debug-command-* -output "$out/debug-command"
 
 zsh Scripts/check-minimum-system.sh .build/xcode-compat/Build/Products/Debug/wdrop-dev.app "${archs[@]}"
-for binary in "$out"/compat-runtime-probe "$out"/legacy-ui-tests "$out"/text-entry-tests "$out"/debug-command; do
+for binary in "$out"/compat-runtime-probe "$out"/legacy-ui-tests "$out"/text-entry-tests "$out"/debug-command \
+    "$out"/pasteboard-tool; do
     for arch in "${archs[@]}"; do
         version=$(vtool -arch "$arch" -show-build "$binary" | awk '$1 == "minos" { print $2; exit }')
         [[ $version == "$minimum" ]] || { echo "${binary##*/} ${arch} 的最低系统是 ${version}，应为 ${minimum}" >&2; exit 1; }

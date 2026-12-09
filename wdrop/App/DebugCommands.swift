@@ -130,6 +130,12 @@
                     postHIDClick(at: NSPoint(x: guide.panel.frame.maxX - margin - 20, y: guide.panel.frame.midY))
                 },
             ]
+            // Issue #3 兼容性冒烟：按身份截取窗口并写出窗口信息，见 windowSnapshot
+            for role in WindowRole.allCases {
+                commands["window." + role.rawValue] = {
+                    windowSnapshot(role, sheet: sheetController, guide: guide)
+                }
+            }
             // MW-01：打开管理窗口，切换侧边栏中的位置和视图
             for command in ManagementWindowController.debugCommands {
                 commands["manager." + command] = { manager()?.debugPerform(command) }
@@ -344,21 +350,83 @@
         }
 
         private static func capture(_ window: NSWindow) {
+            let url = URL.temporaryDirectory.appending(path: "wdrop-capture.png")
+            guard capture(window, to: url) else { return }
+            logger.notice(
+                "capture: \(type(of: window), privacy: .public) \(url.path(percentEncoded: false), privacy: .public)")
+        }
+
+        /// 窗口在屏幕上的样子写成 PNG，成功时返回 true。
+        @discardableResult
+        private static func capture(_ window: NSWindow, to url: URL) -> Bool {
             typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
             guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else {
                 logger.notice("capture: no symbol")
-                return
+                return false
             }
             let capture = unsafeBitCast(symbol, to: Capture.self)
             // 8 = kCGWindowListOptionIncludingWindow，1 = kCGWindowImageBoundsIgnoreFraming
-            guard let image = capture(.null, 8, UInt32(window.windowNumber), 1)?.takeRetainedValue() else {
+            guard let image = capture(.null, 8, UInt32(window.windowNumber), 1)?.takeRetainedValue(),
+                let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
+                (try? data.write(to: url)) != nil
+            else {
                 logger.notice("capture: no image")
-                return
+                return false
             }
-            let url = URL.temporaryDirectory.appending(path: "wdrop-capture.png")
-            try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: url)
+            return true
+        }
+
+        /// 兼容性冒烟（Scripts/run-compat-smoke.sh）按身份检查的窗口。
+        enum WindowRole: String, CaseIterable {
+            case sheet, confirmation, textEntry, view, manager, guide, onboarding
+        }
+
+        /// 找到这个身份的窗口，写出 `wdrop-window-<Bundle ID>-<身份>.json`（是否找到、是否可见、是否 key、标题和状态），
+        /// 窗口可见时再截图到同名的 `.png`。文件名和内容都带本 App 的 Bundle ID，同一用户同时运行的几份副本互不混淆。
+        /// 找不到或不可见时不截图，脚本据此判定失败，
+        /// 不会退回截取别的窗口。
+        private static func windowSnapshot(
+            _ role: WindowRole, sheet: SheetController, guide: AccessibilityGuideController
+        ) {
+            let window: NSWindow?
+            var detail = ""
+            switch role {
+            case .sheet:
+                window = sheet.panel
+                detail = "cards=\(sheet.cards.items.count)"
+            case .confirmation:
+                window = NSApp.windows.first { $0.delegate === sheet.confirmation }
+            case .textEntry:
+                window = NSApp.windows.first { TextEntryController.shared.owns($0) }
+            case .view:
+                window = sheet.quickLook.window
+            case .manager:
+                window = NSApp.windows.first { $0.windowController is ManagementWindowController }
+                if let manager = window?.windowController as? ManagementWindowController {
+                    detail = manager.model.section.map { String(describing: $0) } ?? "nil"
+                }
+            case .guide:
+                window = guide.panel
+            case .onboarding:
+                window = NSApp.windows.first { $0.windowController is OnboardingWindowController }
+            }
+            let base = URL.temporaryDirectory.appending(
+                path: "wdrop-window-\(AppInfo.bundleIdentifier)-\(role.rawValue)")
+            let image = base.appendingPathExtension("png")
+            try? FileManager.default.removeItem(at: image)
+            let visible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+            let captured = visible && window.map { capture($0, to: image) } == true
+            let info: [String: Any] = [
+                "bundleID": AppInfo.bundleIdentifier, "role": role.rawValue, "found": window != nil, "visible": visible,
+                "captured": captured,
+                "key": window?.isKeyWindow ?? false, "title": window?.title ?? "", "detail": detail,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) {
+                try? data.write(to: base.appendingPathExtension("json"), options: .atomic)
+            }
             logger.notice(
-                "capture: \(type(of: window), privacy: .public) \(url.path(percentEncoded: false), privacy: .public)")
+                "window \(role.rawValue, privacy: .public): found=\(window != nil) visible=\(visible) captured=\(captured)"
+            )
         }
 
         private static func snapshotSheet(_ panel: NSPanel) {
