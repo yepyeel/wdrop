@@ -1281,7 +1281,13 @@ private struct ItemBrowserToolbar: ViewModifier {
                 Button {
                     model.perform(.newText(model.currentCollection))
                 } label: {
-                    Label("New Text", systemImage: "square.and.pencil")
+                    Label {
+                        Text("New Text")
+                    } icon: {
+                        // .unifiedCompact 工具栏胶囊高 24 pt，较窄的图标给 16 pt 最小宽度以保持正圆外框。
+                        Image(systemName: "square.and.pencil")
+                            .frame(minWidth: 16)
+                    }
                 }
                 .controlSize(.small)
                 .help(Text("New Text"))
@@ -1306,7 +1312,12 @@ private struct ItemBrowserToolbar: ViewModifier {
             Button {
                 model.showsInspector.toggle()
             } label: {
-                Label("Preview Pane", systemImage: "sidebar.trailing")
+                Label {
+                    Text("Preview Pane")
+                } icon: {
+                    Image(systemName: "sidebar.trailing")
+                        .frame(minWidth: 16)
+                }
             }
             .controlSize(.small)
             .help(Text(model.showsInspector ? "Hide Preview Pane" : "Show Preview Pane"))
