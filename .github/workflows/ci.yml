@@ -3,7 +3,8 @@ name: CI
 # `checks`, `build-and-test` and `release-build` are required status checks on `main`. The workflow therefore runs
 # on every push and pull request: a path filter on the trigger would leave those checks pending forever on a
 # docs-only pull request. The `changes` job decides instead, and the other jobs are skipped (which GitHub reports
-# as passing) when only docs or release-only files changed.
+# as passing) when only docs or release-only files changed. `ui-regression` is not a required check yet: watch it
+# for a week or two and make it required once it is stable.
 
 on:
   push:
@@ -136,8 +137,43 @@ jobs:
       - name: Check minimum system version
         run: zsh Scripts/check-minimum-system.sh .build/xcode/Build/Products/Release/wdrop.app
 
+  ui-regression:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The UI regression suites in Scripts/RegressionTests, including the ones that open visible windows or take
+    # keyboard focus, so developers only need to run the quiet ones on their own Mac (Scripts/test-ui.sh without
+    # arguments). AgentCLIConfiguration is skipped here because the runner has no Claude Code or Codex CLI.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
+
+      # AgentApproval links the object files of this build.
+      - name: Build wdrop (Debug, ad-hoc signed)
+        run: |
+          xcodebuild -project wdrop.xcodeproj -scheme wdrop \
+            -destination "platform=macOS,arch=$(uname -m)" \
+            -derivedDataPath .build/xcode \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
+            -quiet build
+
+      - name: Run UI regression suites
+        run: bash Scripts/test-ui.sh --all --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-regression-logs
+          path: .build/ui-regression
+          retention-days: 14
+
   notify-failure:
-    needs: [changes, checks, build-and-test, release-build]
+    needs: [changes, checks, build-and-test, release-build, ui-regression]
     if: failure()
     runs-on: ubuntu-latest
     steps:
