@@ -94,6 +94,14 @@ jobs:
           echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
           echo "Resolved release: version=$VERSION tag=$TAG build=$BUILD_NUMBER revision=$REVISION"
 
+      - name: Verify bilingual changelog
+        if: inputs.skip_sparkle != true && inputs.prerelease != true
+        run: |
+          python3 Scripts/update-appcast-notes.py \
+            --check \
+            --changelog CHANGELOG.md \
+            --version "${{ steps.meta.outputs.version }}"
+
       - name: Run unit tests
         run: |
           bash Scripts/test-build-isolation.sh
@@ -227,6 +235,13 @@ jobs:
             --download-url-prefix "https://github.com/${{ github.repository }}/releases/download/${TAG}/" \
             -o "$PAGES_DIR/appcast.xml" \
             "$STAGE_DIR"
+
+          python3 Scripts/update-appcast-notes.py \
+            --changelog CHANGELOG.md \
+            --appcast "$PAGES_DIR/appcast.xml" \
+            --version "$VERSION" \
+            --build "${{ steps.meta.outputs.build_number }}" \
+            --revision "${{ steps.meta.outputs.revision }}"
 
           git -C "$PAGES_DIR" config user.name "github-actions[bot]"
           git -C "$PAGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
