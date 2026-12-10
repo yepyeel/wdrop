@@ -2,6 +2,20 @@
 
 这里的内容会显示在 App 的更新窗口和 GitHub Releases。
 
+## Unreleased
+
+### 简体中文
+
+#### 修复
+
+- 没有使用 wdrop 时，不再一直占用较多 CPU
+
+### English
+
+#### Fixed
+
+- wdrop no longer uses noticeable CPU while idle
+
 ## 1.4.1 - 2026-12-10
 
 ### 简体中文

@@ -4,7 +4,8 @@ import GRDB
 import Search
 import Storage
 
-/// SH-11：闲置计时、结果释放、重开恢复及迟到结果回归；不打开窗口或读取用户数据。
+/// SH-11：闲置计时、结果释放、重开恢复及迟到结果回归；授权引导的卡片隐藏后卸载（Issue #13）。
+/// 不读取用户数据，唯一显示的窗口是全透明的。
 @main
 enum IdleMemoryLifecycleTests {
     private static var checks = 0
@@ -15,6 +16,7 @@ enum IdleMemoryLifecycleTests {
         try await listsReleaseAndRestore()
         try await lateThumbnailCannotRefill()
         sameTabKeepsSearch()
+        await hiddenGuideUnmountsCard()
         print("PASS: \(checks) idle memory lifecycle checks")
     }
 
@@ -232,6 +234,56 @@ enum IdleMemoryLifecycleTests {
         expect(!model.isSearchFocused, "保留搜索但不抢输入焦点")
         model.resetForPresentation(opening: .clipboard)
         expect(model.query.isEmpty && model.libraryView == .all, "换标签重置搜索和库视图")
+    }
+
+    /// Issue #13：卡片上的循环动画在窗口隐藏后仍会逐帧刷新，所以只能在显示期间挂载。
+    /// 不打开系统设置，直接传入它的窗口位置；面板全透明，等待期间不接收鼠标。
+    private static func hiddenGuideUnmountsCard() async {
+        let guide = AccessibilityGuideController()
+        let panel = guide.panel
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        func icon() -> AppIconDragView? {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            return panel.contentView.flatMap { descendant(in: $0) }
+        }
+        let settings = CGRect(x: 200, y: 400, width: 700, height: 500)
+
+        expect(icon() == nil, "引导没有开始时不挂载卡片")
+        guide.follow(settings)
+        weak let first = icon()
+        expect(panel.isVisible && first != nil, "系统设置在前台时显示卡片")
+        let size = panel.frame.size
+        expect(size.width == 350 + FloatingCard.shadowMargin * 2 && size.height > 100, "面板按卡片内容设置大小")
+
+        guide.follow(nil)
+        expect(!panel.isVisible, "切到其他 App 时隐藏卡片")
+        await eventually { first == nil && icon() == nil }
+
+        guide.follow(settings)
+        weak let second = icon()
+        expect(panel.isVisible && second != nil && panel.frame.size == size, "切回系统设置时恢复同样大小的卡片")
+        guide.cancel()
+        expect(!panel.isVisible, "引导结束时隐藏卡片")
+        await eventually { second == nil && icon() == nil }
+
+        // 拖动途中切走再切回：开始拖的视图已经离开窗口，拖动结束时仍要让面板恢复接收鼠标
+        guide.follow(settings)
+        guard let dragged = icon() else { fatalError("再次开始引导时应显示卡片") }
+        panel.ignoresMouseEvents = false
+        dragged.beginPassthrough()
+        expect(panel.ignoresMouseEvents, "拖动期间面板不接收鼠标")
+        guide.follow(nil)
+        await eventually { dragged.window == nil }
+        guide.follow(settings)
+        expect(icon() != nil && icon() !== dragged && panel.ignoresMouseEvents, "拖动没有结束时重新显示，面板仍不接收鼠标")
+        dragged.endPassthrough()
+        expect(!panel.ignoresMouseEvents, "拖动结束后面板恢复接收鼠标")
+        guide.cancel()
+    }
+
+    private static func descendant<V: NSView>(in view: NSView) -> V? {
+        (view as? V) ?? view.subviews.lazy.compactMap { descendant(in: $0) }.first
     }
 
     private final class DatabaseBlocker: @unchecked Sendable {
