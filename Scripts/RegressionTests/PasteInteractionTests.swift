@@ -926,6 +926,8 @@ enum PasteInteractionTests {
             await waitUntil { (try? database.items(in: .shelf).count) == 1 }
             let added = try database.items(in: .shelf).first
             expect(added?.storage == .reference && added?.title == "拖入的文件.txt", "文件必须以引用放入暂存")
+            // 暂存写入完成后，切换标签还要等主线程上的回调。
+            await waitUntil { sheet.debugTab == .shelf && !sheet.drop.isActive }
             expect(sheet.debugTab == .shelf && !sheet.drop.isActive, "投放后回到普通状态并切到暂存标签（SH-46）")
 
             pasteboard.clearContents()
