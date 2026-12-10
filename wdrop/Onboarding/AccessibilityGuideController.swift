@@ -38,6 +38,7 @@ final class AccessibilityGuideController {
     let panel = FloatingPanel()
     private let hostingController = NSHostingController(rootView: AnyView(EmptyView()))
     private let card = GuideCardModel()
+    private var isCardMounted = false
     private var task: Task<Void, Never>?
     private var onFinish: ((Outcome) -> Void)?
 
@@ -50,7 +51,6 @@ final class AccessibilityGuideController {
         panel.contentViewController = hostingController
         // 点击关闭按钮和拖动图标时不成为 key window，系统设置留在前台
         panel.becomesKeyOnlyIfNeeded = true
-        hostingController.rootView = AnyView(GuideCard(model: card) { [weak self] in self?.cancel() })
     }
 
     /// 打开权限页并显示卡片。引导已经在进行时只把权限页重新打开，结果仍然交给最初的调用方。
@@ -78,12 +78,7 @@ final class AccessibilityGuideController {
                 return
             }
             tick += 1
-            if let window = frontSettingsWindow() {
-                place(below: window)
-            } else {
-                // 用户切到了其他 App：卡片不留在别人的窗口上，切回来时再显示
-                panel.orderOut(nil)
-            }
+            follow(frontSettingsWindow())
             if settingsApp != nil {
                 hasLaunched = true
             } else if hasLaunched || clock.now > deadline {
@@ -105,7 +100,7 @@ final class AccessibilityGuideController {
 
     private func finish(_ outcome: Outcome) {
         task = nil
-        panel.orderOut(nil)
+        hideCard()
         let onFinish = onFinish
         self.onFinish = nil
         onFinish?(outcome)
@@ -135,7 +130,18 @@ final class AccessibilityGuideController {
         }
     }
 
+    /// 把卡片放到系统设置的窗口下方。用户切到了其他 App 时没有窗口：卡片不留在别人的窗口上，切回来时再显示。
+    /// 回归测试直接调用，不用打开系统设置。
+    func follow(_ window: CGRect?) {
+        if let window {
+            place(below: window)
+        } else {
+            hideCard()
+        }
+    }
+
     private func place(below window: CGRect) {
+        setCardMounted(true)
         let margin = FloatingCard.shadowMargin
         // 不能用 NSHostingView.fittingSize：sizingOptions 为空时它不计算 SwiftUI 内容，会得到 0
         let size = hostingController.sizeThatFits(in: CGSize(width: 10_000, height: 10_000))
@@ -152,6 +158,21 @@ final class AccessibilityGuideController {
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+    }
+
+    private func hideCard() {
+        panel.orderOut(nil)
+        setCardMounted(false)
+    }
+
+    /// 卡片只在显示期间留在视图树里（Issue #13）：macOS 26 起，箭头的循环动画在窗口隐藏后仍然逐帧刷新，一直占用 CPU。
+    private func setCardMounted(_ mounted: Bool) {
+        guard mounted != isCardMounted else { return }
+        isCardMounted = mounted
+        hostingController.rootView =
+            mounted
+            ? AnyView(GuideCard(model: card) { [weak self] in self?.cancel() })
+            : AnyView(EmptyView())
     }
 }
 
@@ -187,7 +208,6 @@ private struct GuideCard: View {
             AppIconDragSource()
                 .frame(width: 56, height: 56)
             VStack(alignment: .leading, spacing: 6) {
-                // 系统的「减弱动态效果」打开时，符号动画自动停止
                 Label {
                     Text("Drag wdrop into the list above")
                 } icon: {
@@ -209,7 +229,7 @@ private struct GuideCard: View {
     }
 }
 
-/// 卡片上指向系统设置列表的箭头。
+/// 卡片上指向系统设置列表的箭头。「减弱动态效果」打开时保持静止。
 private struct GuideArrow: View {
     /// macOS 14、15 每隔这么久跳一下，和 macOS 26 的周期动画节奏相近。
     private static let interval: Duration = .seconds(2)
@@ -219,9 +239,9 @@ private struct GuideArrow: View {
     var body: some View {
         if #available(macOS 26, *), !LegacyUI.isForced {
             Image(systemName: "arrow.up")
-                .symbolEffect(.wiggle.up, options: .repeat(.periodic(delay: 1.5)))
+                .symbolEffect(.wiggle.up, options: .repeat(.periodic(delay: 1.5)), isActive: !reduceMotion)
         } else {
-            // D-107：macOS 14、15 没有 wiggle 和周期重复，按固定间隔触发一次 bounce；减弱动态效果时保持静止。
+            // D-107：macOS 14、15 没有 wiggle 和周期重复，按固定间隔触发一次 bounce。
             Image(systemName: "arrow.up")
                 .symbolEffect(.bounce.up, value: bounces)
                 .task(id: reduceMotion) {

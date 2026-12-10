@@ -24,6 +24,8 @@ final class AppIconDragView: NSView, NSDraggingSource {
 
     private let icon = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
     private var mouseDownEvent: NSEvent?
+    /// 拖动期间不接收鼠标事件的窗口。卡片可能在拖动途中收起，那时这个视图已经不在窗口里，结束时仍要恢复它。
+    private var passthroughWindow: NSWindow?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -93,17 +95,27 @@ final class AppIconDragView: NSView, NSDraggingSource {
 
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
 
-    // 卡片的透明边距压在系统设置窗口的底部，拖动时让出来，不挡住列表
     func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
-        window?.ignoresMouseEvents = true
+        beginPassthrough()
         Self.logger.notice("guide drag began")
     }
 
     func draggingSession(
         _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
     ) {
-        window?.ignoresMouseEvents = false
+        endPassthrough()
         Self.logger.notice("guide drag ended: operation=\(operation.rawValue)")
+    }
+
+    /// 卡片的透明边距压在系统设置窗口的底部，拖动时让出来，不挡住列表。
+    func beginPassthrough() {
+        passthroughWindow = window
+        passthroughWindow?.ignoresMouseEvents = true
+    }
+
+    func endPassthrough() {
+        passthroughWindow?.ignoresMouseEvents = false
+        passthroughWindow = nil
     }
 }
 
