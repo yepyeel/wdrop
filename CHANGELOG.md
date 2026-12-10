@@ -2,9 +2,15 @@
 
 这里的内容会显示在 App 的更新窗口和 GitHub Releases。
 
-## Unreleased
+## 1.4.1 - 2026-12-10
 
 ### 简体中文
+
+#### 改进
+
+- 重新打开图片时缩略图显示更快，闲置时占用内存更少
+- 内容很多时，分类列表和批量操作响应更快
+- 剪贴板图片的缩略图会缓存在本机，最多占用 64 MB，可随时清理
 
 #### 修复
 
@@ -13,6 +19,12 @@
 - 拖着内容移出底部栏又马上移回时，可以正常投放
 
 ### English
+
+#### Changed
+
+- Image thumbnails reopen faster, and wdrop uses less memory when idle
+- Category lists and batch actions respond faster with large collections
+- Thumbnails of clipboard images are cached on your Mac, up to 64 MB, clearable anytime
 
 #### Fixed
 
