@@ -172,6 +172,8 @@ final class ConfirmationController: NSObject, NSWindowDelegate {
         removeKeyMonitor()
         // 立即移除，让前台 App 的窗口尽快重新成为 key window
         panel.orderOut(nil)
+        // 不留着旧内容：macOS 26 上，下一张输入名称的卡片直接替换旧卡片时，输入框得不到焦点（D-58）
+        hostingController.rootView = AnyView(EmptyView())
         continuation.resume(returning: choice)
     }
 

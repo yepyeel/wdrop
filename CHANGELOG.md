@@ -2,6 +2,24 @@
 
 这里的内容会显示在 App 的更新窗口和 GitHub Releases。
 
+## Unreleased
+
+### 简体中文
+
+#### 修复
+
+- macOS 26 上清空搜索后，卡片可以正常拖出和双击粘贴
+- macOS 26 上再次新建集合时，可以直接输入名称
+- 拖着内容移出底部栏又马上移回时，可以正常投放
+
+### English
+
+#### Fixed
+
+- Cards can be dragged out and double-clicked to paste after clearing a search on macOS 26
+- You can type a name right away when creating another collection on macOS 26
+- Dropping works when you drag out of the Sheet and right back in
+
 ## 1.4.0 - 2026-12-09
 
 ### 简体中文

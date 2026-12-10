@@ -34,12 +34,17 @@ final class DropModel {
 
     private(set) var session: Session?
 
+    /// 每次进入投放态加 1。`end()` 清空了目标的位置，退场动画没播完就再次拖入时视图会被复用、位置也没变，
+    /// 靠它让视图重新报告位置。
+    private(set) var generation = 0
+
     /// 投放目标在 Sheet 中的位置，用来判断鼠标在哪个目标上。
     @ObservationIgnored var targetFrames: [Target: CGRect] = [:]
 
     var isActive: Bool { session != nil }
 
     func begin(_ content: Content, sourceAppName: String?) {
+        generation &+= 1
         session = Session(content: content, sourceAppName: sourceAppName, target: nil, modifiers: [])
     }
 
