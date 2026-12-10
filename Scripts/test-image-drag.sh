@@ -6,9 +6,7 @@ test_dir="$(mktemp -d "${TMPDIR:-/tmp}/wdrop-image-drag-tests.XXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
 
 # 使用内存数据库、临时图片和独立测试剪贴板，不弹出 Sheet 或开始系统拖拽。
-swift build --package-path "$repo_root/Packages/wdropkit" --quiet
-products="$repo_root/Packages/wdropkit/.build/out/Products/Debug"
-sqlite_module="$repo_root/Packages/wdropkit/.build/checkouts/GRDB.swift/Sources/GRDBSQLite/module.modulemap"
+source "$repo_root/Scripts/wdropkit-products.sh"
 
 xcrun swiftc -swift-version 6 -default-isolation MainActor -parse-as-library -D DEBUG \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \
