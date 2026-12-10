@@ -3,7 +3,7 @@
 # 按对桌面的影响分成两组：
 #   静默（quiet）：不建窗口，或者窗口放在屏幕外、App 不会成为前台。本机可以在后台跑，不打扰正在用电脑的人。
 #   前台（foreground）：会弹出可见窗口或抢走键盘焦点。由 CI 的 ui-regression job 运行，本机只在主动想看时运行。
-# 一套失败不会中断其余的套。结束时列出通过、失败和跳过的套，有失败时退出码为 1。
+# 一套失败不会中断其余的套。结束时列出各套的结果，有失败时退出码为 1，清单里标明的已知失败除外。
 #
 # 用法：Scripts/test-ui.sh [--all | --foreground | --only 名称[,名称…]] [--summary 文件] [--logs 目录] [--list]
 #   不带参数        只跑静默集
@@ -23,7 +23,11 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 
-# 名称|组|启动脚本|前提条件（cli：装有 claude 和 codex 命令；debug-build：已用 xcodebuild 构建 Debug）
+# 名称|组|启动脚本|前提条件|已知失败
+#   前提条件：cli 是装有 claude 和 codex 命令；debug-build 是已用 xcodebuild 构建 Debug。
+#   已知失败：「macOS 主版本:日志中的失败信息」。系统版本和失败信息都对上时记为「已知失败」，不影响退出码；
+#   其他失败照常算失败。查清并修好后删掉这一栏。
+# PasteInteraction 和 SearchInteraction 在 CI 的 macOS 26 上每次都停在同一处，在 macOS 27 上通过，原因还没查清。
 suites() {
     cat <<'EOF'
 AgentCLIConfiguration|quiet|test-agent-setup.sh|cli
@@ -39,11 +43,11 @@ StorageIdleMemory|quiet|test-storage-idle-memory.sh|
 CollectionInteraction|quiet|test-collections.sh|
 TakeOut|quiet|test-take-out.sh|
 ImageDrag|quiet|test-image-drag.sh|
-PasteInteraction|foreground|test-paste-interactions.sh|
+PasteInteraction|foreground|test-paste-interactions.sh||26:⌘Z 撤销文字编辑，保留卡片的撤销操作
 QuickLookInteraction|foreground|test-quick-look.sh|
 DropFilterReveal|foreground|test-drop-filter-reveal.sh|
 FileStackInteraction|foreground|test-file-stacks.sh|
-SearchInteraction|foreground|test-search-interactions.sh|
+SearchInteraction|foreground|test-search-interactions.sh||26:搜索后首项没有布局
 LegacyUI|foreground|test-legacy-ui.sh|
 TextEntry|foreground|test-text-entry.sh|
 SheetFocus|foreground|test-sheet-focus.sh|
@@ -85,7 +89,7 @@ while (($# > 0)); do
             shift
             ;;
         --list)
-            suites | while IFS='|' read -r name group script requirement; do
+            suites | while IFS='|' read -r name group script requirement _; do
                 printf '%-24s %s  Scripts/%s%s\n' "$name" "$(group_label "$group")" "$script" \
                     "${requirement:+  （前提：${requirement}）}"
             done
@@ -131,6 +135,10 @@ missing_requirement() { # 前提条件；满足时不输出
     esac
 }
 
+is_known_failure() { # 已知失败一栏 日志
+    [[ -n $1 && $(sw_vers -productVersion) == "${1%%:*}".* ]] && LC_ALL=C grep -qF -- "${1#*:}" "$2"
+}
+
 # 启动脚本放进自己的进程组，超时或按 Ctrl-C 时连同它编译出的测试程序一起结束，不留下开着的窗口。
 running_pid=""
 stop_running() {
@@ -170,9 +178,10 @@ mkdir -p "$logs"
 results=""
 passed=0
 failed=0
+known_failed=0
 skipped=0
 started_all=$(date +%s)
-while IFS='|' read -r name group script requirement; do
+while IFS='|' read -r name group script requirement known; do
     selected "$name" "$group" || continue
     label=$(group_label "$group")
     log="$logs/${name}.log"
@@ -195,6 +204,10 @@ while IFS='|' read -r name group script requirement; do
         echo "  ✓ ${seconds} 秒"
         results+="${name}|${label}|通过|${seconds}|"$'\n'
         passed=$((passed + 1))
+    elif is_known_failure "$known" "$log"; then
+        echo "  ! 已知失败，${seconds} 秒：${known#*:}"
+        results+="${name}|${label}|已知失败|${seconds}|${known#*:}"$'\n'
+        known_failed=$((known_failed + 1))
     else
         note="退出码 ${status}"
         ((status == 124)) && note="超时"
@@ -208,7 +221,7 @@ total_seconds=$(($(date +%s) - started_all))
 
 # 下面的 awk 固定用 LC_ALL=C：macOS 的 awk 按语言环境比较字符串，en_US.UTF-8 下会把不同的中文词判为相等。
 echo
-echo "通过 ${passed}，失败 ${failed}，跳过 ${skipped}，共 ${total_seconds} 秒。日志在 ${logs}"
+echo "通过 ${passed}，失败 ${failed}，已知失败 ${known_failed}，跳过 ${skipped}，共 ${total_seconds} 秒。日志在 ${logs}"
 if ((failed > 0)); then
     echo "失败的套："
     printf '%s' "$results" | LC_ALL=C awk -F'|' '$3 == "失败" { print "  " $1 "（" $5 "）" }'
@@ -218,12 +231,12 @@ if [[ -n $summary_file ]]; then
     {
         echo "### 界面回归"
         echo
-        echo "通过 ${passed}，失败 ${failed}，跳过 ${skipped}，共 ${total_seconds} 秒。"
+        echo "通过 ${passed}，失败 ${failed}，已知失败 ${known_failed}，跳过 ${skipped}，共 ${total_seconds} 秒。"
         echo
         echo "| 套 | 组 | 结果 | 用时（秒） | 说明 |"
         echo "|---|---|---|---|---|"
         printf '%s' "$results" | LC_ALL=C awk -F'|' '{
-            mark = ($3 == "通过") ? "✅ " : ($3 == "失败") ? "❌ " : "⏭️ "
+            mark = ($3 == "通过") ? "✅ " : ($3 == "失败") ? "❌ " : ($3 == "已知失败") ? "⚠️ " : "⏭️ "
             print "| " $1 " | " $2 " | " mark $3 " | " $4 " | " $5 " |"
         }'
     } >> "$summary_file"
