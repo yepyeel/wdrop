@@ -61,9 +61,7 @@ struct CardRow: View {
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.86).combined(with: .opacity))
                         .id(item.id)
                         // 拖出卡片时用来判断按下的是哪一张（PRD-01 §6.4）
-                        .onGeometryChange(for: CGRect.self) { proxy in
-                            proxy.frame(in: .global)
-                        } action: { frame in
+                        .onGlobalFrameChange { frame in
                             cards.cardFrames[item.id] = frame
                         }
                         .onDisappear {

@@ -211,9 +211,7 @@ private struct DropTargetView: View {
         .animation(.spring(duration: 0.28, bounce: 0.4), value: isRedirected)
         .animation(.spring(duration: 0.22, bounce: 0.35), value: activeStorage)
         // 窗口坐标（左上角为原点），和 SheetContainerView 中拖拽的位置一致
-        .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .global)
-        } action: { frame in
+        .onGlobalFrameChange(token: drop.generation) { frame in
             drop.targetFrames[target] = frame
         }
     }
@@ -250,9 +248,7 @@ private struct CollectionTargets: View {
                 .scaleEffect(isHot ? 1.04 : 1)
                 .animation(.spring(duration: 0.2, bounce: 0.4), value: isHot)
                 // 窗口坐标（左上角为原点），和 SheetContainerView 中拖拽的位置一致
-                .onGeometryChange(for: CGRect.self) { proxy in
-                    proxy.frame(in: .global)
-                } action: { frame in
+                .onGlobalFrameChange(token: drop.generation) { frame in
                     drop.targetFrames[.collection(collection.id)] = frame
                 }
                 .accessibilityLabel(Text("Pin to “\(collection.name)”"))

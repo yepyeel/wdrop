@@ -27,7 +27,6 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 #   前提条件：cli 是装有 claude 和 codex 命令；debug-build 是已用 xcodebuild 构建 Debug。
 #   已知失败：「macOS 主版本:日志中的失败信息」。系统版本和失败信息都对上时记为「已知失败」，不影响退出码；
 #   其他失败照常算失败。查清并修好后删掉这一栏。
-# PasteInteraction 和 SearchInteraction 在 CI 的 macOS 26 上每次都停在同一处，在 macOS 27 上通过，原因还没查清。
 suites() {
     cat <<'EOF'
 AgentCLIConfiguration|quiet|test-agent-setup.sh|cli
@@ -43,11 +42,11 @@ StorageIdleMemory|quiet|test-storage-idle-memory.sh|
 CollectionInteraction|quiet|test-collections.sh|
 TakeOut|quiet|test-take-out.sh|
 ImageDrag|quiet|test-image-drag.sh|
-PasteInteraction|foreground|test-paste-interactions.sh||26:⌘Z 撤销文字编辑，保留卡片的撤销操作
+PasteInteraction|foreground|test-paste-interactions.sh|
 QuickLookInteraction|foreground|test-quick-look.sh|
 DropFilterReveal|foreground|test-drop-filter-reveal.sh|
 FileStackInteraction|foreground|test-file-stacks.sh|
-SearchInteraction|foreground|test-search-interactions.sh||26:搜索后首项没有布局
+SearchInteraction|foreground|test-search-interactions.sh|
 LegacyUI|foreground|test-legacy-ui.sh|
 TextEntry|foreground|test-text-entry.sh|
 SheetFocus|foreground|test-sheet-focus.sh|
