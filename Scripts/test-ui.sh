@@ -206,11 +206,12 @@ while IFS='|' read -r name group script requirement; do
 done < <(suites)
 total_seconds=$(($(date +%s) - started_all))
 
+# 下面的 awk 固定用 LC_ALL=C：macOS 的 awk 按语言环境比较字符串，en_US.UTF-8 下会把不同的中文词判为相等。
 echo
 echo "通过 ${passed}，失败 ${failed}，跳过 ${skipped}，共 ${total_seconds} 秒。日志在 ${logs}"
 if ((failed > 0)); then
     echo "失败的套："
-    printf '%s' "$results" | awk -F'|' '$3 == "失败" { print "  " $1 "（" $5 "）" }'
+    printf '%s' "$results" | LC_ALL=C awk -F'|' '$3 == "失败" { print "  " $1 "（" $5 "）" }'
 fi
 
 if [[ -n $summary_file ]]; then
@@ -221,7 +222,7 @@ if [[ -n $summary_file ]]; then
         echo
         echo "| 套 | 组 | 结果 | 用时（秒） | 说明 |"
         echo "|---|---|---|---|---|"
-        printf '%s' "$results" | awk -F'|' '{
+        printf '%s' "$results" | LC_ALL=C awk -F'|' '{
             mark = ($3 == "通过") ? "✅ " : ($3 == "失败") ? "❌ " : "⏭️ "
             print "| " $1 " | " $2 " | " mark $3 " | " $4 " | " $5 " |"
         }'
