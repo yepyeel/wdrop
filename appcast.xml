@@ -3,6 +3,18 @@
     <channel>
         <title>wdrop</title>
         <item>
+            <title>wdrop 1.4.2</title>
+            <pubDate>Thu, 10 Dec 2026 07:17:16 +0000</pubDate>
+            <sparkle:version>32</sparkle:version>
+            <sparkle:shortVersionString>1.4.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description xml:lang="zh-Hans"><![CDATA[<h3>修复</h3>
+<ul><li>没有使用 wdrop 时，不再一直占用较多 CPU</li></ul>]]></description>
+            <description xml:lang="en"><![CDATA[<h3>Fixed</h3>
+<ul><li>wdrop no longer uses noticeable CPU while idle</li></ul>]]></description>
+            <enclosure url="https://github.com/yepyeel/wdrop/releases/download/v1.4.2/wdrop-1.4.2.dmg" length="13714284" type="application/octet-stream" sparkle:edSignature="E5ft++gWAOGL7HvIOdIOO+g5RRWLOppxM4MXMC45cfYOdEHh5AaYQdvEzmVhm42CdTAvKHHby9L0VjQFZOJABA=="/>
+        </item>
+        <item>
             <title>wdrop 1.4.1</title>
             <pubDate>Thu, 10 Dec 2026 05:51:00 +0000</pubDate>
             <sparkle:version>31</sparkle:version>
