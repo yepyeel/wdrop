@@ -58,7 +58,7 @@ enum PasteInteractionTests {
         Task { @MainActor in
             // 防止回归导致 continuation 未恢复时测试无限等待。
             let timeout = Task {
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: .seconds(180))
                 guard !Task.isCancelled else { return }
                 fail("交互测试超时")
             }
@@ -337,12 +337,19 @@ enum PasteInteractionTests {
         await sleep(300)
 
         // 已确认后的等待同样可以取消。
-        panel = await prepare(sheet, secure: true)
-        pressReturn(panel)
-        await sleep(450)
-        guard let confirmedCard = NSApp.keyWindow else { fail("确认卡片未显示") }
-        pressReturn(confirmedCard)
-        await sleep(20)
+        // 机器慢时 20 ms 的等待可能拖到粘贴已经发出，那样就不是要测的情况，重来一次。
+        for attempt in 1... {
+            panel = await prepare(sheet, secure: true)
+            pressReturn(panel)
+            await sleep(450)
+            guard let confirmedCard = NSApp.keyWindow else { fail("确认卡片未显示") }
+            pressReturn(confirmedCard)
+            await sleep(20)
+            if FakeAutoPaste.sentTargets.isEmpty { break }
+            guard attempt < 5 else { fail("确认后总是来不及在粘贴发出前重新打开") }
+            sheet.hide()
+            await waitUntilHidden(panel)
+        }
         sheet.show()
         await sleep(180)
         expect(FakeAutoPaste.sentTargets.isEmpty, "确认后重新打开也不能执行旧粘贴")
@@ -356,7 +363,7 @@ enum PasteInteractionTests {
         await sleep(450)
         guard let normalCard = NSApp.keyWindow else { fail("确认卡片未显示") }
         pressReturn(normalCard)
-        await sleep(180)
+        await waitUntil { !FakeAutoPaste.sentTargets.isEmpty }
         expect(FakeAutoPaste.sentTargets == [confirmedTarget], "正常确认后必须粘贴一次")
 
         // 用户取消时只保留复制结果。
@@ -554,6 +561,8 @@ enum PasteInteractionTests {
         }
         var cardUndoCount = 0
         sheet.actions.undoAction = { cardUndoCount += 1 }
+        // 打字的撤销分组在事件循环下一轮才结束；没结束就删除，系统会把两步合成一步撤销
+        await waitUntil { editor.undoManager?.groupingLevel == 0 }
         editor.setSelectedRange(NSRange(location: 1, length: 0))
         sendKey(panel, code: 51, characters: "\u{7F}", modifiers: .command)
         expect(editor.string == "a" && sheet.model.query == "a", "⌘⌫ 只删除光标到行首的搜索文字")
@@ -706,8 +715,14 @@ enum PasteInteractionTests {
             // 选中和回车落在同一轮事件循环时，收起动画会被打断；实际操作中它们至少隔一帧
             await sleep(100)
             pressReturn(panel)
-            await waitUntil { !FakeAutoPaste.sentTargets.isEmpty }
-            expect(panel.isVisible && cards.items.first?.id == newer.id, "Sheet 滑出途中卡片不能换位")
+            // 面板移除之后才记录这次粘贴。滑出期间一直检查顺序，不看某个固定时刻，机器慢时也成立
+            expect(panel.isVisible, "按下回车后 Sheet 还在滑出")
+            var movedWhileVisible = false
+            for _ in 0..<400 where panel.isVisible {
+                if cards.items.first?.id != newer.id { movedWhileVisible = true }
+                await sleep(5)
+            }
+            expect(!movedWhileVisible, "Sheet 滑出途中卡片不能换位")
             await waitUntilHidden(panel)
             await waitUntil { cards.items.first?.id == older.id }
             expect(cards.items.first?.id == older.id, "Sheet 滑完后把粘贴的卡片移到最前（CB-24）")
