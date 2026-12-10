@@ -6,9 +6,7 @@ test_dir="$(mktemp -d "${TMPDIR:-/tmp}/wdrop-text-entry-tests.XXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
 
 # 用 AppKit 真正处理重放的按键；剪切、复制、粘贴只记录调用，不读写系统剪贴板。
-swift build --package-path "$repo_root/Packages/wdropkit" --quiet
-products="$repo_root/Packages/wdropkit/.build/out/Products/Debug"
-sqlite_module="$repo_root/Packages/wdropkit/.build/checkouts/GRDB.swift/Sources/GRDBSQLite/module.modulemap"
+source "$repo_root/Scripts/wdropkit-products.sh"
 
 xcrun swiftc -swift-version 6 -default-isolation MainActor -parse-as-library -D DEBUG \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \

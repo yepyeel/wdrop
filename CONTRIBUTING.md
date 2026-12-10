@@ -38,7 +38,21 @@ xcodebuild -project wdrop.xcodeproj -scheme wdrop \
   -derivedDataPath .build/xcode test
 ```
 
-The UI regression suites in `Scripts/RegressionTests/` are not part of either command, and CI does not run them. Each has its own runner, such as `bash Scripts/test-sheet-focus.sh`. Most of them open real windows for a moment. If your change touches the UI they cover, run the matching script.
+The UI regression suites in `Scripts/RegressionTests/` are not part of either command. Run them with `Scripts/test-ui.sh`:
+
+```bash
+# Quiet suites only: no visible windows and no focus changes, so you can keep working
+bash Scripts/test-ui.sh
+
+# All suites, including the ones that open windows and take keyboard focus (what CI runs)
+bash Scripts/test-ui.sh --all
+
+# List the suites and their groups, or run a few by name
+bash Scripts/test-ui.sh --list
+bash Scripts/test-ui.sh --only SheetFocus,TextEntry
+```
+
+CI runs every suite in the `ui-regression` job and attaches the logs to the run, so you don't have to run the window-opening suites on your own Mac.
 
 ## Submitting a Pull Request
 

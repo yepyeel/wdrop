@@ -6,9 +6,7 @@ test_dir="$(mktemp -d "${TMPDIR:-/tmp}/wdrop-search-highlight-tests.XXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
 
 # 使用内存数据库和离屏渲染，不打开窗口、不读取系统剪贴板。
-swift build --package-path "$repo_root/Packages/wdropkit" --quiet
-products="$repo_root/Packages/wdropkit/.build/out/Products/Debug"
-sqlite_module="$repo_root/Packages/wdropkit/.build/checkouts/GRDB.swift/Sources/GRDBSQLite/module.modulemap"
+source "$repo_root/Scripts/wdropkit-products.sh"
 
 xcrun swiftc -swift-version 6 -default-isolation MainActor -parse-as-library -D DEBUG \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \
