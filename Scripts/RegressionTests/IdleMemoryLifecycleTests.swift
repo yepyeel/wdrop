@@ -31,7 +31,8 @@ enum IdleMemoryLifecycleTests {
         expect(releases == 0, "底部栏打开时不释放")
         sheetOpen = false
         controller.activityChanged()
-        try? await Task.sleep(for: .milliseconds(10))
+        // 只让倒计时的任务开始等待。这里再睡一小段会和倒计时赛跑：CI 机器慢时两个定时器一起晚到，先后不定
+        await Task.yield()
         managerOpen = true
         controller.activityChanged()
         try? await Task.sleep(for: .milliseconds(70))
