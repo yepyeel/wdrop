@@ -1,0 +1,40 @@
+.github {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid #ffffff29;
+  border-radius: 999px;
+  background: #ffffff0d;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.github:hover { background: #ffffff1a }
+.github-stars {
+  padding-left: 10px;
+  margin-left: 3px;
+  border-left: 1px solid #ffffff29;
+  color: #d3d3de;
+  font: 600 14px/1.4 var(--mono);
+}
+html:lang(zh) .github-label:lang(en),
+html:lang(en) .github-label:lang(zh) { display: none }
+
+@media (max-width: 640px) {
+  .github { padding: 0 9px }
+  .github-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .github-stars { margin: 0; padding-left: 7px; font-size: 12px }
+  .nav .link, .nav .pill { padding: 0 7px }
+}
+@media (max-width: 460px) {
+  .nav .brand { font-size: 0; gap: 0 }
+  .nav > div { gap: 4px }
+}
