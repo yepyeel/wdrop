@@ -28,6 +28,7 @@ enum ImageTextSelectionTests {
                 if ImageAnalyzer.isSupported {
                     try await verifySelection()
                     try await verifyPreviewWindow()
+                    try await verifyMemory()
                     print("PASS: \(checks) image text selection checks")
                 } else {
                     // 没有实况文本的机器（部分虚拟机）上只确认图片照常显示、不出现选择层。
@@ -203,6 +204,14 @@ enum ImageTextSelectionTests {
         expect(selection.overlay == nil, "没有文字的图片不出现选择层")
         await eventually("没有文字时隐藏按钮") { controls.fittingSize.width == width }
 
+        // 透明底的图片：黑字和白字都能识别。
+        for color in [NSColor.black, .white] {
+            let clear = NSImage(cgImage: picture("Transparent text", background: nil, color: color), size: .zero)
+            canvas.setImage(clear)
+            selection.recognize(clear)
+            await eventually("识别透明底上的文字") { selection.overlay?.text.contains("Transparent") == true }
+        }
+
         // 识别途中换图：晚到的结果不能盖到新图片上。
         let late = NSImage(cgImage: picture("Late result"), size: .zero)
         canvas.setImage(late)
@@ -247,12 +256,14 @@ enum ImageTextSelectionTests {
         func overlay() -> ImageAnalysisOverlayView? { canvas()?.scrollView.imageView.textSelection.overlay }
 
         await eventually("打开静态图片自动识别") { overlay()?.text.contains("Hello") == true }
-        weak let first = overlay()
+        weak let first = canvas()
+        let shared = overlay()
         state.item = alternatives
         await eventually("确认是静态图后照常识别") {
-            overlay() !== first && overlay()?.text.contains("Hello") == true
+            canvas() !== first && overlay()?.text.contains("Hello") == true
         }
-        await eventually("切换条目后释放上一张的选择层") { first == nil }
+        await eventually("切换条目后释放上一张的画布") { first == nil }
+        expect(overlay() === shared, "切换图片沿用同一个选择层")
         state.item = animated
         await eventually("动图开始播放") { loader.activeAnimationCount == 1 }
         try await Task.sleep(for: .seconds(1.5))
@@ -260,7 +271,6 @@ enum ImageTextSelectionTests {
 
         state.item = still
         await eventually("切回静态图重新识别") { overlay() != nil }
-        weak let oldOverlay = overlay()
         weak let oldCanvas = canvas()
         weak let oldImage = canvas()?.scrollView.imageView.image
         state.isPresented = false
@@ -268,9 +278,69 @@ enum ImageTextSelectionTests {
         window.contentView = nil
         host = nil
         loader.releaseLargePreviews()
-        await eventually("关闭后释放选择层、画布和图片") {
-            oldOverlay == nil && oldCanvas == nil && oldImage == nil
+        await eventually("关闭后释放画布和图片") { oldCanvas == nil && oldImage == nil }
+        expect(
+            shared?.superview == nil && shared?.analysis == nil && shared?.delegate == nil, "留用的选择层不带上一张图片的内容")
+    }
+
+    /// D-95、D-111：反复打开大图，占用不随看过的图片增加；快速翻图时识别不堆积。
+    private static func verifyMemory() async throws {
+        let size = CGSize(width: 2_645, height: 2_645)
+        for text in [nil, "Hello selectable world"] {
+            var closed: [Double] = []
+            for index in 0..<10 {
+                let finished = ImageTextSelection.finishedRecognitionCount
+                await open(picture(text.map { "\($0) \(index)" }, size: size)) { selection in
+                    await eventually("大图完成识别") { ImageTextSelection.finishedRecognitionCount > finished }
+                    expect((selection.overlay != nil) == (text != nil), "有文字时才出现选择层")
+                }
+                closed.append(residentMiB())
+            }
+            // 前三次包含系统识别框架的加载。一张图解码后约 27 MiB，之后七次合计也不能多出一张。
+            let settled = closed.dropFirst(3)
+            print("Recognition RSS MiB: \(closed.map { String(format: "%.0f", $0) }.joined(separator: ", "))")
+            expect(settled.max()! - settled.first! < 27, "反复识别大图不增加占用")
         }
+
+        let finished = ImageTextSelection.finishedRecognitionCount
+        for index in 0..<6 {
+            await open(picture("Quick switch \(index)", size: size)) { _ in
+                try? await Task.sleep(for: .milliseconds(230))
+            }
+        }
+        await eventually("途中关闭的识别都已结束") { ImageTextSelection.activeRecognitionCount == 0 }
+        expect(ImageTextSelection.finishedRecognitionCount > finished, "快速翻图时启动过识别")
+        expect(ImageTextSelection.peakRecognitionCount == 1, "同时只运行一个识别")
+    }
+
+    /// 打开一张图片，执行检查后关闭，等画布和图片释放。
+    private static func open(_ image: CGImage, _ body: (ImageTextSelection) async -> Void) async {
+        weak var oldCanvas: ImagePreviewCanvas?
+        do {
+            let canvas = ImagePreviewCanvas(image: NSImage(cgImage: image, size: .zero))
+            oldCanvas = canvas
+            let window = present(canvas)
+            let selection = canvas.scrollView.imageView.textSelection
+            selection.recognize(canvas.scrollView.imageView.poster!)
+            await body(selection)
+            selection.reset()
+            window.contentView = nil
+            window.close()
+        }
+        await eventually("关闭后释放画布") { oldCanvas == nil }
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+
+    private static func residentMiB() -> Double {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        expect(result == KERN_SUCCESS, "可读取当前测试进程的 RSS")
+        return Double(info.resident_size) / 1_048_576
     }
 
     private static func verifyUnsupported() async throws {
@@ -372,17 +442,21 @@ enum ImageTextSelectionTests {
         }
     }
 
-    private static func picture(_ text: String?) -> CGImage {
+    private static func picture(
+        _ text: String?, size: CGSize = imageSize, background: NSColor? = .white, color: NSColor = .black
+    ) -> CGImage {
         let context = CGContext(
-            data: nil, width: Int(imageSize.width), height: Int(imageSize.height), bitsPerComponent: 8, bytesPerRow: 0,
+            data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        context.setFillColor(NSColor.white.cgColor)
-        context.fill(CGRect(origin: .zero, size: imageSize))
+        if let background {
+            context.setFillColor(background.cgColor)
+            context.fill(CGRect(origin: .zero, size: size))
+        }
         if let text {
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
             (text as NSString).draw(
                 at: NSPoint(x: 200, y: 700),
-                withAttributes: [.font: NSFont.systemFont(ofSize: 48), .foregroundColor: NSColor.black])
+                withAttributes: [.font: NSFont.systemFont(ofSize: 48), .foregroundColor: color])
             NSGraphicsContext.current = nil
         }
         return context.makeImage()!
